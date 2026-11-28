@@ -139,13 +139,13 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
 
 维护版会检查项目虚拟环境的运行依赖。损坏的环境会在备份后尝试重建一次。重建失败时会尝试恢复原环境，Termux 输出会显示诊断日志和保留目录的位置。
 
-正式 APK 在[本仓库的 Releases](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/releases)。维护版来自本仓库的 [termux-server 分支](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/tree/termux-server)，固定提交为 [853eff28ada5aea1ecb331268c71e023d99dee86](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/commit/853eff28ada5aea1ecb331268c71e023d99dee86)。
+正式 APK 在[本仓库的 Releases](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/releases)。维护版来自本仓库的 [termux-server 分支](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/tree/termux-server)，固定提交为 [c1d48a2e24c3927daa2b780675aabdb904fd347c](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/commit/c1d48a2e24c3927daa2b780675aabdb904fd347c)。
 
 1. **备份旧实例。** 记下实际运行目录、启动命令和端口，按原有方式停止旧服务。将整个反代目录及实际生效的 `.env`、`config.yaml` 和 `data/` 备份到 Termux 私有目录。`data/` 可能包含 `accounts/`、`registry.json`、`presets.json`、`stats.json` 和 `rotator_state.json`。如设置过 `AISTUDIO_CONFIG_FILE`、`AISTUDIO_DATA_DIR`、`AISTUDIO_ACCOUNTS_DIR`、`AISTUDIO_AUTH_FILE`、`AISTUDIO_STATS_FILE` 或 `AISTUDIO_ROTATOR_STATE_FILE`，也备份它们实际指向的文件或目录。
 2. **在新目录安装维护版。** 以下命令使用 Termux HOME 下的 `aistudio-api-v2-test`。如果该目录已经存在，请先选择另一个未使用的目录并相应调整命令。
 
    ```bash
-   commit=853eff28ada5aea1ecb331268c71e023d99dee86
+   commit=c1d48a2e24c3927daa2b780675aabdb904fd347c
    target="$HOME/aistudio-api-v2-test"
    [ ! -e "$target" ] && [ ! -L "$target" ] &&
      git clone --single-branch --branch termux-server https://github.com/Arigels/AIStudioProxyHelper-Stable-Release.git "$target" &&

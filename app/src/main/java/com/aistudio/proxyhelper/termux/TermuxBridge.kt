@@ -134,7 +134,7 @@ object TermuxBridge {
         "https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_universal.apk"
     private const val MAINTAINED_BRANCH = "termux-server"
     private const val PREVIOUS_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
-    private const val MAINTAINED_COMMIT = "853eff28ada5aea1ecb331268c71e023d99dee86"
+    private const val MAINTAINED_COMMIT = "c1d48a2e24c3927daa2b780675aabdb904fd347c"
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**

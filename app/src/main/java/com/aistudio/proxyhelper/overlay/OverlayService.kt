@@ -1054,6 +1054,7 @@ class OverlayService : Service() {
         val dependencySetup = OverlayState.dependencySetup
         val repo = SettingsRepository(applicationContext)
         val deployingNow =
+            snapshot.deploying || OverlayState.deployStartedAt > 0L || repo.deploymentId.isNotEmpty()
         val everDeployed = snapshot.hasDeployed ||
             repo.hasDeployed ||
             repo.deploySucceeded ||
