@@ -1991,7 +1991,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val missing = if (("PY=OK" in lines || "PY=MISSING" in lines) &&
             ("UV=OK" in lines || "UV=MISSING" in lines)
         ) {
-            buildList {
+            buildList<TermuxDependencyCommand> {
                 if ("PY=MISSING" in lines) add(TermuxDependencyCommand.PYTHON)
                 if ("UV=MISSING" in lines) add(TermuxDependencyCommand.UV)
             }
