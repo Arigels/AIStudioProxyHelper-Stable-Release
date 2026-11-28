@@ -183,10 +183,26 @@ class SettingsRepository(context: Context) {
             prefs.edit().putBoolean(KEY_HAS_IMPORTED_ACCOUNT, value).apply()
         }
 
+    fun getTavernStartCommand(): String =
+        prefs.getString(KEY_TAVERN_START_COMMAND, "") ?: ""
+
+    fun saveTavernStartCommand(command: String): Boolean {
+        if (command.isBlank()) return false
+        if (command.toByteArray(Charsets.UTF_8).size > TAVERN_COMMAND_MAX_BYTES) return false
+        prefs.edit().putString(KEY_TAVERN_START_COMMAND, command).apply()
+        return true
+    }
+
+    fun clearTavernStartCommand() {
+        prefs.edit().remove(KEY_TAVERN_START_COMMAND).apply()
+    }
+
     companion object {
+        const val TAVERN_COMMAND_MAX_BYTES = 8 * 1024
         private const val PREFS_NAME = "aistudio_proxy_helper_prefs"
         private const val KEY_PORT = "port"
         private const val KEY_CLIENT_CONNECTION_CONFIRMED = "client_connection_confirmed"
+        private const val KEY_TAVERN_START_COMMAND = "tavern_start_command"
         private const val KEY_PROXY_URL = "proxy_url"
         private const val KEY_WEB_PASSWORD = "web_password"
         private const val KEY_INSTALL_DIR = "install_dir"

@@ -31,7 +31,9 @@ import com.aistudio.proxyhelper.overlay.OverlaySnapshot
 import com.aistudio.proxyhelper.overlay.OverlayState
 import com.aistudio.proxyhelper.network.ProxyApiClient
 import com.aistudio.proxyhelper.termux.SilentKeepaliveCommands
+import com.aistudio.proxyhelper.termux.TavernDispatchHandle
 import com.aistudio.proxyhelper.termux.TermuxBridge
+import com.aistudio.proxyhelper.termux.TermuxCommandOutcome
 import com.aistudio.proxyhelper.termux.TermuxRuntimeResult
 import com.aistudio.proxyhelper.termux.TermuxDispatchResult
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +46,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+enum class ProxyHealthState { UNKNOWN, ONLINE, CONFIRMED_OFFLINE }
 
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
@@ -97,6 +101,11 @@ data class MainUiState(
     val bulkToggling: Boolean = false,
     /** 第一次服务状态请求已返回（无论在线 / 离线）；用于启动分流，不能用 checking 判断 */
     val statusLoaded: Boolean = false,
+    val proxyHealthState: ProxyHealthState = ProxyHealthState.UNKNOWN,
+    val tavernStartCommand: String = "",
+    val tavernLaunchBusy: Boolean = false,
+    val tavernStatusText: String? = null,
+    val proxyLaunchStatusText: String? = null,
     /** 上次确认在线的时间；0 表示从没在线过。用于首屏占位 */
     val lastOnlineAt: Long = 0L,
     /** 最近一次网络结论；null 表示网络正常或尚未判定，不显示提示 */
@@ -123,6 +132,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val RUNTIME_UNCONFIRMED = "现象：暂时无法确认执行结果。\n原因：Termux 未返回可核实的状态。\n下一步：打开 Termux 检查是否正常运行，再返回「反代」页查看。"
         private const val RUNTIME_COMMAND_FAILED = "现象：Termux 未能完成操作。\n原因：后台命令执行失败。\n下一步：打开 Termux 检查环境，返回后重试。"
         private const val STOP_FAILED = "无法向 Termux 发送停止命令。请检查 Termux 授权和外部调用后重试。"
+        private const val TAVERN_CHECKING_AND_DISPATCHING = "正在检查 Termux 并发送启动指令…"
+        private const val TAVERN_DISPATCHED = "酒馆启动指令已发送，请在酒馆页面确认是否可用。"
+        private const val TAVERN_ALREADY_RUNNING = "酒馆启动任务正在运行，请在酒馆页面确认是否可用。"
+        private const val TAVERN_EXITED_ZERO = "酒馆启动指令已结束，请在酒馆页面确认是否可用。"
+        private const val TAVERN_START_FAILED =
+            "现象：酒馆启动指令执行失败。\n原因：指令、安装目录或 Termux 环境可能有问题。\n下一步：打开 Termux 验证指令，再返回修改或重试。"
+        private const val TAVERN_TERMUX_NOT_READY =
+            "现象：未能调用 Termux。\n原因：可能尚未安装 Termux、授予权限或启用外部调用。\n下一步：打开「首次准备」完成设置，再返回重试。"
+        private const val TAVERN_RESULT_UNCONFIRMED =
+            "现象：未能确认酒馆启动指令是否已执行。\n原因：Termux 未返回本次结果。\n下一步：先在酒馆页面或 Termux 确认，再决定是否重试。"
+        private const val PROXY_ALREADY_ONLINE = "反代已在线，继续使用当前服务。"
+        private const val PROXY_STARTING = "正在启动反代，等待服务上线。"
+        private const val PROXY_ONLINE_CONFIRMED = "反代服务已上线。"
+        private const val PROXY_UNKNOWN_NOT_STARTED =
+            "现象：暂时无法确认反代状态。\n原因：本次状态检查没有明确结果。\n下一步：返回反代页查看状态后再试。"
+        private const val PROXY_START_UNCONFIRMED =
+            "现象：未能确认反代已上线。\n原因：反代可能仍在启动，或 Termux 中出现错误。\n下一步：打开 Termux 查看运行情况。"
     }
 
     private val settingsRepo = SettingsRepository(application)
@@ -139,7 +165,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var runtimeJob: Job? = null
     private var runtimeInstallJob: Job? = null
     private var actionMonitorJob: Job? = null
+    private var tavernResultJob: Job? = null
+    private var proxyLaunchJob: Job? = null
+    private var activeTavernHandle: TavernDispatchHandle? = null
     private var dispatchSeq: Long = 0L
+    private var tavernOperationSeq: Long = 0L
     private var stoppingPort: Int? = null
 
     private val _uiState = MutableStateFlow(
@@ -160,7 +190,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             canDrawOverlays = android.provider.Settings.canDrawOverlays(application),
             overlayRunning = OverlayService.isRunning,
             deploySucceeded = settingsRepo.deploySucceeded,
-            clientConnectionConfirmed = settingsRepo.clientConnectionConfirmed
+            clientConnectionConfirmed = settingsRepo.clientConnectionConfirmed,
+            tavernStartCommand = settingsRepo.getTavernStartCommand()
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -204,7 +235,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 service = it.service.copy(online = true, checking = true),
-                                statusLoaded = true
+                                statusLoaded = true,
+                                proxyHealthState = ProxyHealthState.ONLINE
                             )
                         }
                     }
@@ -294,10 +326,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsRepo.deploySucceeded = true
                 OverlayState.deployStartedAt = 0L
             }
+            val nextProxyHealthState = if (status.online) {
+                ProxyHealthState.ONLINE
+            } else {
+                probeFreshProxyHealth(currentSettings)
+            }
+            if (currentSettings != _uiState.value.settings) return@launch
             _uiState.update {
                 it.copy(
                     service = status,
                     statusLoaded = true,
+                    proxyHealthState = nextProxyHealthState,
                     networkVerdict = if (status.online) null else it.networkVerdict,
                     hasDeployed = settingsRepo.hasDeployed,
                     deploySucceeded = settingsRepo.deploySucceeded
@@ -654,18 +693,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(checkingTermux = true, deployMessage = "正在检查 Termux 外部调用。") }
             viewModelScope.launch {
                 val id = java.util.UUID.randomUUID().toString()
-                var report: String? = null
-                if (TermuxBridge.runEnvProbe(ctx, id)) {
-                    for (poll in 1..24) {
-                        delay(250)
-                        val body = LogCollector.environmentReport(id)
-                        if (!body.isNullOrBlank()) {
-                            report = body
-                            break
-                        }
-                    }
-                }
-                if (report == null) {
+                val probe = probeTermuxExternalCall(ctx, id)
+                val report = probe.report
+                if (!probe.externalReady || report == null) {
                     _uiState.update { it.copy(checkingTermux = false, offerConfiguration = true, deployMessage = "探测未收到本次回执。") }
                     return@launch
                 }
@@ -805,6 +835,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 it.copy(
                                     service = status,
                                     statusLoaded = true,
+                                    proxyHealthState = ProxyHealthState.ONLINE,
                                     hasDeployed = true,
                                     deploySucceeded = true,
                                     deploying = false,
@@ -839,6 +870,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 it.copy(
                                     service = status,
                                     statusLoaded = true,
+                                    proxyHealthState = ProxyHealthState.CONFIRMED_OFFLINE,
                                     snackbarMessage = "反代服务已停止（端口 ${settings.port} 已释放）"
                                 )
                             }
@@ -1407,6 +1439,312 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun describeResult(result: TermuxDispatchResult): String = when (result) {
         TermuxDispatchResult.SentToTermux -> "已派发未回话（已向 Termux 发送后台指令，不保证已完成，请稍后用 get_status 确认）"
         TermuxDispatchResult.DispatchFailed -> "发送失败，请检查 Termux 授权和外部调用。"
+    }
+
+    fun saveTavernCommand(rawCommand: String): Boolean {
+        if (rawCommand.isBlank()) return false
+        if (!settingsRepo.saveTavernStartCommand(rawCommand)) return false
+        _uiState.update { it.copy(tavernStartCommand = rawCommand) }
+        return true
+    }
+
+    fun clearTavernCommand() {
+        settingsRepo.clearTavernStartCommand()
+        _uiState.update { it.copy(tavernStartCommand = "") }
+    }
+
+    fun launchTavernAndProxy() {
+        if (_uiState.value.tavernLaunchBusy) return
+        val commandSnapshot = settingsRepo.getTavernStartCommand()
+        if (commandSnapshot.isBlank()) return
+
+        val opId = ++tavernOperationSeq
+        tavernResultJob?.cancel()
+        proxyLaunchJob?.cancel()
+        activeTavernHandle?.cancelWait?.invoke()
+        activeTavernHandle = null
+
+        _uiState.update {
+            it.copy(
+                tavernLaunchBusy = true,
+                tavernStatusText = TAVERN_CHECKING_AND_DISPATCHING,
+                proxyLaunchStatusText = null
+            )
+        }
+
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val settingsSnapshot = _uiState.value.settings
+            val probeId = java.util.UUID.randomUUID().toString()
+            val probe = probeTermuxExternalCall(ctx, probeId)
+            if (tavernOperationSeq != opId) return@launch
+
+            if (!probe.env.termuxInstalled || !probe.env.termuxRunCommandGranted || !probe.externalReady) {
+                val needExternalConfig = probe.env.termuxInstalled &&
+                    probe.env.termuxRunCommandGranted &&
+                    !probe.externalReady
+                _uiState.update {
+                    it.copy(
+                        tavernLaunchBusy = false,
+                        offerConfiguration = if (needExternalConfig) true else it.offerConfiguration,
+                        tavernStatusText = TAVERN_TERMUX_NOT_READY,
+                        proxyLaunchStatusText = null
+                    )
+                }
+                return@launch
+            }
+
+            if (_uiState.value.offerConfiguration) {
+                _uiState.update { it.copy(offerConfiguration = false) }
+            }
+
+            val freshProxyState = probeFreshProxyHealth(settingsSnapshot)
+            if (tavernOperationSeq != opId) return@launch
+            _uiState.update { it.copy(proxyHealthState = freshProxyState) }
+
+            val tavernRequestId = java.util.UUID.randomUUID().toString()
+            LogCollector.append("[酒馆] 派发启动任务")
+            val tavernHandle = TermuxBridge.dispatchTavernStart(ctx, commandSnapshot, tavernRequestId)
+            activeTavernHandle = tavernHandle
+
+            if (!tavernHandle.dispatched) {
+                _uiState.update {
+                    it.copy(tavernStatusText = TAVERN_TERMUX_NOT_READY)
+                }
+            } else {
+                _uiState.update {
+                    it.copy(tavernStatusText = TAVERN_DISPATCHED)
+                }
+                tavernResultJob = viewModelScope.launch {
+                    val outcome = tavernHandle.result?.await() ?: return@launch
+                    if (tavernOperationSeq != opId) return@launch
+                    val nextText = when (outcome) {
+                        is TermuxCommandOutcome.ExternalAppsDisabled -> {
+                            _uiState.update { it.copy(offerConfiguration = true) }
+                            TAVERN_TERMUX_NOT_READY
+                        }
+                        is TermuxCommandOutcome.TermuxError,
+                        TermuxCommandOutcome.Unconfirmed -> TAVERN_RESULT_UNCONFIRMED
+                        is TermuxCommandOutcome.Exited -> when (outcome.exitCode) {
+                            75 -> TAVERN_ALREADY_RUNNING
+                            0 -> TAVERN_EXITED_ZERO
+                            70, 71 -> TAVERN_START_FAILED
+                            else -> TAVERN_START_FAILED
+                        }
+                    }
+                    _uiState.update { it.copy(tavernStatusText = nextText) }
+                }
+            }
+
+            when (freshProxyState) {
+                ProxyHealthState.ONLINE -> {
+                    _uiState.update {
+                        it.copy(
+                            tavernLaunchBusy = false,
+                            proxyLaunchStatusText = PROXY_ALREADY_ONLINE
+                        )
+                    }
+                    refreshServiceStatus(silent = true)
+                }
+
+                ProxyHealthState.UNKNOWN -> {
+                    _uiState.update {
+                        it.copy(
+                            tavernLaunchBusy = false,
+                            proxyLaunchStatusText = PROXY_UNKNOWN_NOT_STARTED
+                        )
+                    }
+                }
+
+                ProxyHealthState.CONFIRMED_OFFLINE -> {
+                    if (settingsRepo.deploymentId.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                tavernLaunchBusy = false,
+                                proxyLaunchStatusText = PROXY_UNKNOWN_NOT_STARTED
+                            )
+                        }
+                        return@launch
+                    }
+                    val proxyMarker = "[派发#${++dispatchSeq}] action=B04_PROXY_START port=${settingsSnapshot.port}"
+                    LogCollector.append(proxyMarker)
+                    val dispatchResult = TermuxBridge.startProxyWithoutStop(ctx, settingsSnapshot)
+                    if (dispatchResult == TermuxDispatchResult.DispatchFailed) {
+                        _uiState.update {
+                            it.copy(
+                                tavernLaunchBusy = false,
+                                proxyLaunchStatusText = PROXY_START_UNCONFIRMED
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(proxyLaunchStatusText = PROXY_STARTING)
+                        }
+                        startTavernProxyHealthPolling(opId, settingsSnapshot, proxyMarker)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startTavernProxyHealthPolling(
+        opId: Long,
+        settings: ProxySettings,
+        dispatchMarker: String
+    ) {
+        proxyLaunchJob?.cancel()
+        proxyLaunchJob = viewModelScope.launch {
+            try {
+                val deadline = System.currentTimeMillis() + ACTION_DISPATCH_TIMEOUT_MS
+                while (isActive && System.currentTimeMillis() < deadline) {
+                    delay(ACTION_DISPATCH_POLL_INTERVAL_MS)
+                    if (tavernOperationSeq != opId) return@launch
+                    val recentLog = LogCollector.getLog(120).substringAfterLast(dispatchMarker, "")
+                    if (recentLog.contains("[启动] 启动失败")) {
+                        LogCollector.append("[启动] 结果：执行失败")
+                        refreshServiceStatus(silent = true)
+                        if (tavernOperationSeq == opId) {
+                            _uiState.update {
+                                it.copy(
+                                    tavernLaunchBusy = false,
+                                    proxyLaunchStatusText = PROXY_START_UNCONFIRMED
+                                )
+                            }
+                        }
+                        return@launch
+                    }
+                    val status = apiClient.fetchServiceStatus(settings)
+                    if (tavernOperationSeq != opId) return@launch
+                    if (status.online && settingsRepo.deploymentId.isEmpty()) {
+                        if (!_uiState.value.service.online) {
+                            LogCollector.append("[部署] verified online port=${settings.port}")
+                        }
+                        settingsRepo.hasDeployed = true
+                        settingsRepo.deploySucceeded = true
+                        OverlayState.deployStartedAt = 0L
+                        _uiState.update {
+                            it.copy(
+                                service = status,
+                                statusLoaded = true,
+                                proxyHealthState = ProxyHealthState.ONLINE,
+                                hasDeployed = true,
+                                deploySucceeded = true,
+                                deploying = false,
+                                tavernLaunchBusy = false,
+                                proxyLaunchStatusText = PROXY_ONLINE_CONFIRMED
+                            )
+                        }
+                        updateOverlaySnapshot(status)
+                        return@launch
+                    }
+                }
+                if (tavernOperationSeq != opId) return@launch
+                refreshServiceStatus(silent = true)
+                _uiState.update {
+                    it.copy(
+                        tavernLaunchBusy = false,
+                        proxyLaunchStatusText = PROXY_START_UNCONFIRMED
+                    )
+                }
+            } finally {
+                if (tavernOperationSeq == opId && _uiState.value.tavernLaunchBusy) {
+                    _uiState.update { it.copy(tavernLaunchBusy = false) }
+                }
+            }
+        }
+    }
+
+    private data class TermuxProbeOutcome(
+        val env: EnvironmentStatus,
+        val externalReady: Boolean,
+        val externalDisabled: Boolean = false,
+        val report: String? = null
+    )
+
+    private suspend fun probeTermuxExternalCall(ctx: Context, probeId: String): TermuxProbeOutcome {
+        val env = EnvironmentChecker.inspect(ctx)
+        _uiState.update { it.copy(environment = env) }
+        if (!env.termuxInstalled || !env.termuxRunCommandGranted) {
+            return TermuxProbeOutcome(env = env, externalReady = false)
+        }
+        val handle = TermuxBridge.runEnvProbeWithStatus(ctx, probeId)
+        if (!handle.dispatched) {
+            return TermuxProbeOutcome(env = env, externalReady = false)
+        }
+        var report: String? = null
+        var disabled = false
+        try {
+            for (poll in 1..24) {
+                val body = LogCollector.environmentReport(probeId)
+                if (!body.isNullOrBlank()) {
+                    report = body
+                    break
+                }
+                if (handle.result?.isCompleted == true) {
+                    when (val outcome = handle.result.await()) {
+                        is TermuxCommandOutcome.ExternalAppsDisabled -> {
+                            disabled = true
+                            break
+                        }
+                        is TermuxCommandOutcome.Exited -> {
+                            val latestBody = LogCollector.environmentReport(probeId)
+                            if (!latestBody.isNullOrBlank()) {
+                                report = latestBody
+                            }
+                            if (outcome.exitCode == 0) break
+                        }
+                        is TermuxCommandOutcome.TermuxError,
+                        TermuxCommandOutcome.Unconfirmed -> break
+                    }
+                }
+                delay(250)
+            }
+            if (report == null && !disabled) {
+                report = LogCollector.environmentReport(probeId)
+            }
+        } finally {
+            handle.cancelWait()
+        }
+        val ready = !disabled && (report != null)
+        return TermuxProbeOutcome(
+            env = env,
+            externalReady = ready,
+            externalDisabled = disabled,
+            report = report
+        )
+    }
+
+    private suspend fun probeFreshProxyHealth(settings: ProxySettings): ProxyHealthState =
+        withContext(Dispatchers.IO) {
+            var conn: java.net.HttpURLConnection? = null
+            try {
+                val url = java.net.URL("${settings.localBaseUrl}/health")
+                conn = (url.openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 1500
+                    readTimeout = 1500
+                    instanceFollowRedirects = false
+                    useCaches = false
+                }
+                if (conn.responseCode in 200..299) {
+                    ProxyHealthState.ONLINE
+                } else {
+                    ProxyHealthState.UNKNOWN
+                }
+            } catch (_: java.net.ConnectException) {
+                ProxyHealthState.CONFIRMED_OFFLINE
+            } catch (_: Exception) {
+                ProxyHealthState.UNKNOWN
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+    override fun onCleared() {
+        tavernResultJob?.cancel()
+        proxyLaunchJob?.cancel()
+        activeTavernHandle?.cancelWait?.invoke()
+        super.onCleared()
     }
 
     private suspend fun buildStatusText(): String {

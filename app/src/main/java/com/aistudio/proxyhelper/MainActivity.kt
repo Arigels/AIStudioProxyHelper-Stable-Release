@@ -564,6 +564,9 @@ fun AIStudioProxyApp(
                         onRestartService = {
                             viewModel.executeTermuxAction(TermuxAction.START_SERVICE)
                         },
+                        onSaveTavernCommand = viewModel::saveTavernCommand,
+                        onClearTavernCommand = viewModel::clearTavernCommand,
+                        onLaunchTavernAndProxy = viewModel::launchTavernAndProxy,
                         onToggleOverlay = viewModel::toggleOverlay,
                         onOpenSecurityKeys = { viewModel.openSecurityKeyDialog(fromNetworkAlert = false) },
                         onDeleteApiKey = viewModel::deleteApiKey

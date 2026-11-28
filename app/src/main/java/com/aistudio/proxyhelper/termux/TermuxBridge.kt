@@ -1,24 +1,45 @@
 package com.aistudio.proxyhelper.termux
 
+import android.app.Activity
+import android.app.DownloadManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.app.DownloadManager
-import android.app.PendingIntent
 import android.os.Environment
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.net.LogCollector
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class TermuxDispatchResult { SentToTermux, DispatchFailed }
+
+sealed class TermuxCommandOutcome {
+    data class Exited(val exitCode: Int) : TermuxCommandOutcome()
+    data object ExternalAppsDisabled : TermuxCommandOutcome()
+    data class TermuxError(val err: Int, val message: String) : TermuxCommandOutcome()
+    data object Unconfirmed : TermuxCommandOutcome()
+}
+
+data class TavernDispatchHandle(
+    val dispatched: Boolean,
+    val result: Deferred<TermuxCommandOutcome>? = null,
+    val cancelWait: () -> Unit = {}
+)
 
 object TermuxBridge {
 
@@ -32,6 +53,55 @@ object TermuxBridge {
     private const val EXTRA_WORKDIR = "com.termux.RUN_COMMAND_WORKDIR"
     private const val EXTRA_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
     private const val EXTRA_SESSION_ACTION = "com.termux.RUN_COMMAND_SESSION_ACTION"
+    private const val EXTRA_COMMAND_LABEL = "com.termux.RUN_COMMAND_COMMAND_LABEL"
+    private const val ACTION_TERMUX_CMD_RESULT = "com.aistudio.proxyhelper.ACTION_TERMUX_CMD_RESULT"
+    private const val SCHEME_TERMUX_CMD = "aistudio-termux-cmd"
+    private const val TAVERN_COMMAND_LABEL = "启动酒馆"
+
+    private val TAVERN_START_SCRIPT = """
+        umask 077
+        command -v flock >/dev/null 2>&1 || exit 70
+        state="${'$'}HOME/.local/state/aistudio-proxy-helper"
+        mkdir -p -- "${'$'}state" || exit 70
+        exec 9>"${'$'}state/tavern-start.lock" || exit 70
+        flock -n -E 75 9
+        lock_result=${'$'}?
+        if [ "${'$'}lock_result" -eq 75 ]; then
+            exit 75
+        fi
+        [ "${'$'}lock_result" -eq 0 ] || exit 70
+        bash -c "${'$'}1" </dev/null >/dev/null 2>&1 9>&-
+        result=${'$'}?
+        [ "${'$'}result" -eq 0 ] || exit 71
+    """.trimIndent()
+
+    private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
+    private val receiverRegistered = AtomicBoolean(false)
+    private val nextPendingCode = AtomicInteger(1000)
+
+    private val commandResultReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val id = intent.data?.schemeSpecificPart ?: return
+            val deferred = pendingCommandResults.remove(id) ?: return
+            val result = intent.getBundleExtra("result")
+            val outcome = when {
+                result == null -> TermuxCommandOutcome.Unconfirmed
+                result.getInt("err", Activity.RESULT_OK) != Activity.RESULT_OK -> {
+                    val err = result.getInt("err", Activity.RESULT_OK)
+                    val errmsg = result.getString("errmsg").orEmpty()
+                    if (errmsg.contains("allow-external-apps")) {
+                        TermuxCommandOutcome.ExternalAppsDisabled
+                    } else {
+                        TermuxCommandOutcome.TermuxError(err, errmsg)
+                    }
+                }
+                result.containsKey("exitCode") ->
+                    TermuxCommandOutcome.Exited(result.getInt("exitCode"))
+                else -> TermuxCommandOutcome.Unconfirmed
+            }
+            deferred.complete(outcome)
+        }
+    }
 
     private const val TERMUX_BASH = "/data/data/com.termux/files/usr/bin/bash"
     private const val TERMUX_HOME = "/data/data/com.termux/files/home"
@@ -91,18 +161,7 @@ object TermuxBridge {
             " --proxy ${shellQuote(it)}"
         } ?: ""
 
-        val envExports = buildList {
-            settings.proxyUrl.trim().takeIf { it.isNotBlank() }?.let {
-                val q = shellQuote(it)
-                add("export AISTUDIO_PROXY=$q")
-                add("export HTTP_PROXY=$q")
-                add("export HTTPS_PROXY=$q")
-            }
-            settings.webPassword.trim().takeIf { it.isNotBlank() }?.let {
-                add("export AISTUDIO_WEB_PASSWORD=${shellQuote(it)}")
-            }
-            add("export AISTUDIO_PORT=$port")
-        }.joinToString(" && ")
+        val envExports = buildEnvExports(settings, port)
 
         val ensureRepoBlock = buildString {
             append("pkg update -y && pkg install -y git && ")
@@ -128,7 +187,7 @@ object TermuxBridge {
                 val stopBlock = buildStopByPortBlock(port)
                 "[ -d $dirExpr ] || exit 1; $stopBlock; " +
                     "if [ \"\$_stop_ok\" -eq 1 ]; then sleep 1; fi; " +
-                    "${runtime}cd $dirExpr && $envExports && bash start.sh --port $port"
+                    buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime)
             }
 
             TermuxAction.STOP_SERVICE -> {
@@ -226,6 +285,52 @@ object TermuxBridge {
         } else {
             TermuxDispatchResult.DispatchFailed
         }
+    }
+
+    /**
+     * 非破坏性反代启动路径：复用启动核心与 B03 保活注入，不执行按端口/进程名停服清理，
+     * 并在后台执行以免抢占当前反代页。
+     */
+    fun startProxyWithoutStop(
+        context: Context,
+        settings: ProxySettings
+    ): TermuxDispatchResult {
+        val dirExpr = normalizeDirExpr(settings.installDir)
+        val port = settings.port.coerceIn(1024, 65535)
+        val envExports = buildEnvExports(settings, port)
+        val core = "[ -d $dirExpr ] || exit 1; " +
+            buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime = true)
+        val script = "( ${captureOutput(core)} ); rc=\$?; " +
+            "if [ \"\$rc\" -ne 0 ]; then curl --noproxy '*' -s -m 3 --data-binary '[启动] 启动失败' " +
+            "http://127.0.0.1:8099/log >/dev/null; fi; exit \"\$rc\""
+        return if (dispatchCommand(context, script, background = true)) {
+            TermuxDispatchResult.SentToTermux
+        } else {
+            TermuxDispatchResult.DispatchFailed
+        }
+    }
+
+    private fun buildEnvExports(settings: ProxySettings, port: Int): String = buildList {
+        settings.proxyUrl.trim().takeIf { it.isNotBlank() }?.let {
+            val q = shellQuote(it)
+            add("export AISTUDIO_PROXY=$q")
+            add("export HTTP_PROXY=$q")
+            add("export HTTPS_PROXY=$q")
+        }
+        settings.webPassword.trim().takeIf { it.isNotBlank() }?.let {
+            add("export AISTUDIO_WEB_PASSWORD=${shellQuote(it)}")
+        }
+        add("export AISTUDIO_PORT=$port")
+    }.joinToString(" && ")
+
+    private fun buildProxyStartCoreBody(
+        dirExpr: String,
+        envExports: String,
+        port: Int,
+        restoreRuntime: Boolean
+    ): String {
+        val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
+        return "${runtime}cd $dirExpr && $envExports && bash start.sh --port $port"
     }
 
     fun copyAndOpenTermux(
@@ -353,11 +458,93 @@ object TermuxBridge {
         return dispatchCommand(context, captureOutput(command), background = true)
     }
 
-    /** 发一次环境探测；返回 false 表示命令都没发出去（权限未开或 Termux 未就绪）。 */
-    fun runEnvProbe(context: Context, requestId: String): Boolean {
+    /** 发一次环境探测；返回带回调句柄，既支持 B01 日志回传也可快速识别 allow-external-apps 拒绝。 */
+    fun runEnvProbeWithStatus(context: Context, requestId: String): TavernDispatchHandle {
         val wrapped = "($ENV_PROBE_BODY) | curl --noproxy '*' -fsS -m 4 --data-binary @- " +
             "http://127.0.0.1:8099/probe/$requestId"
-        return dispatchCommand(context, wrapped, background = true)
+        return dispatchTrackedBackgroundCommand(
+            context = context,
+            arguments = arrayOf("-lc", wrapped),
+            requestId = requestId,
+            label = null
+        )
+    }
+
+    fun dispatchTavernStart(
+        context: Context,
+        commandSnapshot: String,
+        requestId: String
+    ): TavernDispatchHandle {
+        return dispatchTrackedBackgroundCommand(
+            context = context,
+            arguments = arrayOf("-c", TAVERN_START_SCRIPT, "b04-tavern", commandSnapshot),
+            requestId = requestId,
+            label = TAVERN_COMMAND_LABEL
+        )
+    }
+
+    private fun dispatchTrackedBackgroundCommand(
+        context: Context,
+        arguments: Array<String>,
+        requestId: String,
+        label: String?
+    ): TavernDispatchHandle {
+        val app = context.applicationContext
+        ensureCommandResultReceiverRegistered(app)
+        val deferred = CompletableDeferred<TermuxCommandOutcome>()
+        pendingCommandResults[requestId] = deferred
+        val resultIntent = Intent(ACTION_TERMUX_CMD_RESULT).apply {
+            setPackage(app.packageName)
+            data = Uri.fromParts(SCHEME_TERMUX_CMD, requestId, null)
+        }
+        val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        val callback = PendingIntent.getBroadcast(
+            app,
+            nextPendingCode.getAndIncrement(),
+            resultIntent,
+            PendingIntent.FLAG_ONE_SHOT or mutable
+        )
+        val intent = Intent(ACTION_RUN_COMMAND).apply {
+            setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
+            putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
+            putExtra(EXTRA_ARGUMENTS, arguments)
+            putExtra(EXTRA_WORKDIR, TERMUX_HOME)
+            putExtra(EXTRA_BACKGROUND, true)
+            putExtra(EXTRA_SESSION_ACTION, "2")
+            if (label != null) putExtra(EXTRA_COMMAND_LABEL, label)
+            putExtra(EXTRA_PENDING_INTENT, callback)
+        }
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) app.startForegroundService(intent)
+            else app.startService(intent)
+        }.getOrNull() != null
+        if (!started) {
+            pendingCommandResults.remove(requestId)
+            callback.cancel()
+            return TavernDispatchHandle(dispatched = false)
+        }
+        return TavernDispatchHandle(
+            dispatched = true,
+            result = deferred,
+            cancelWait = {
+                pendingCommandResults.remove(requestId)
+                callback.cancel()
+            }
+        )
+    }
+
+    private fun ensureCommandResultReceiverRegistered(app: Context) {
+        if (receiverRegistered.compareAndSet(false, true)) {
+            val filter = IntentFilter(ACTION_TERMUX_CMD_RESULT).apply {
+                addDataScheme(SCHEME_TERMUX_CMD)
+            }
+            ContextCompat.registerReceiver(
+                app,
+                commandResultReceiver,
+                filter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+        }
     }
 
     suspend fun runRuntimeCommand(context: Context, script: String, timeoutMillis: Long): TermuxRuntimeResult {

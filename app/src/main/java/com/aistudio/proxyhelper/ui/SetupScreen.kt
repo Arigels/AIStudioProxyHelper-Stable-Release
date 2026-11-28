@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -57,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +75,7 @@ import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.RuntimeInstall
 import com.aistudio.proxyhelper.data.RuntimePlayback
 import com.aistudio.proxyhelper.data.RuntimeReport
+import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.network.NetworkVerdict
@@ -100,6 +103,9 @@ fun SetupScreen(
     onOpenGuide: () -> Unit,
     onAiAssist: () -> Unit,
     onRestartService: () -> Unit,
+    onSaveTavernCommand: (String) -> Boolean,
+    onClearTavernCommand: () -> Unit,
+    onLaunchTavernAndProxy: () -> Unit,
     onToggleOverlay: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit
@@ -134,11 +140,14 @@ fun SetupScreen(
         )
 
 
-        val canRestart = uiState.deploySucceeded && uiState.statusLoaded && !uiState.service.online
-        if (canRestart) {
-            RestartProxyCard(onRestart = onRestartService)
-        } else if (uiState.clientConnectionConfirmed) {
-            Text("重启反代", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        if (uiState.deploySucceeded && uiState.statusLoaded) {
+            RestartProxyCard(
+                uiState = uiState,
+                onSaveTavernCommand = onSaveTavernCommand,
+                onClearTavernCommand = onClearTavernCommand,
+                onLaunchTavernAndProxy = onLaunchTavernAndProxy,
+                onRestart = onRestartService
+            )
         }
         if (uiState.clientConnectionConfirmed) {
             RuntimeRecommendationsCard(
@@ -185,7 +194,8 @@ fun SetupScreen(
             uiState = uiState,
             onOpenOverlaySettings = onToggleOverlay,
             onRequestPermission = onRequestTermuxPermission,
-            onOpenTermux = onOpenTermux
+            onOpenTermux = onOpenTermux,
+            onConfigure = { onExecuteAction(TermuxAction.ENABLE_EXTERNAL_APPS) }
         )
 
         // 5. 高级设置（默认折叠）
@@ -465,11 +475,16 @@ private fun PrerequisitesCard(
     uiState: MainUiState,
     onOpenOverlaySettings: () -> Unit,
     onRequestPermission: () -> Unit,
-    onOpenTermux: () -> Unit
+    onOpenTermux: () -> Unit,
+    onConfigure: () -> Unit
 ) {
     val env = uiState.environment
     val canDrawOverlay = uiState.canDrawOverlays
-    val allDone = env.termuxInstalled && env.termuxRunCommandGranted && canDrawOverlay && uiState.deploySucceeded
+    val allDone = env.termuxInstalled &&
+        env.termuxRunCommandGranted &&
+        canDrawOverlay &&
+        uiState.deploySucceeded &&
+        !uiState.offerConfiguration
     if (allDone) return
 
     ElevatedCard(
@@ -504,6 +519,13 @@ private fun PrerequisitesCard(
             ChecklistRow(env.termuxRunCommandGranted, "授权 Termux 并启用外部调用", "允许反代助手向 Termux 发送部署和管理命令。")
             if (!env.termuxRunCommandGranted && env.termuxInstalled) {
                 OutlinedButton(onClick = onRequestPermission) { Text("授权 Termux") }
+            }
+            if (uiState.offerConfiguration && env.termuxRunCommandGranted) {
+                OutlinedButton(onClick = onConfigure) { Text("复制配置命令并打开 Termux") }
+                Text(
+                    text = "尚未确认 Termux 外部调用。需要补配时，请复制配置命令，在 Termux 粘贴并回车执行。",
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
             env.termuxVersionName?.let { Text("Termux $it", style = MaterialTheme.typography.bodySmall) }
             Text(if (env.termuxInstalled) "首次打开时，请等待 Termux 初始化完成，再返回反代助手。" else "下载完成后请手动安装。")
@@ -747,49 +769,254 @@ private fun AdvancedSettingsCard(
 
 @Composable
 private fun RestartProxyCard(
+    uiState: MainUiState,
+    onSaveTavernCommand: (String) -> Boolean,
+    onClearTavernCommand: () -> Unit,
+    onLaunchTavernAndProxy: () -> Unit,
     onRestart: () -> Unit
 ) {
     val context = LocalContext.current
+    val savedCommand = uiState.tavernStartCommand
+    var isEditing by rememberSaveable { mutableStateOf(false) }
+    var draftCommand by rememberSaveable(savedCommand) { mutableStateOf(savedCommand) }
+    var showClearConfirm by remember { mutableStateOf(false) }
+    var showTooLongError by remember { mutableStateOf(false) }
+    val showInputArea = savedCommand.isEmpty() || isEditing
+    val isConfirmedOffline = !uiState.service.online &&
+        uiState.proxyHealthState == ProxyHealthState.CONFIRMED_OFFLINE
+    val cardColors = if (isConfirmedOffline) {
+        CardDefaults.elevatedCardColors(containerColor = Color(0xFFFFF1F2))
+    } else {
+        CardDefaults.elevatedCardColors()
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清除已保存的酒馆启动指令？") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirm = false
+                        isEditing = false
+                        showTooLongError = false
+                        onClearTavernCommand()
+                    }
+                ) {
+                    Text("清除指令")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.elevatedCardColors(containerColor = Color(0xFFFFF1F2))
+        colors = cardColors
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "重启反代",
+                text = "酒馆与反代",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
-                color = Color(0xFFB91C1C)
+                color = if (isConfirmedOffline) Color(0xFFB91C1C) else MaterialTheme.colorScheme.onSurface
             )
-            Text(
-                text = "反代没有在运行。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Surface(
-                color = Color(0xFFFFF4D6),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+
+            if (isConfirmedOffline) {
                 Text(
-                    text = "反代服务运行时必须保持VPN开启且持续运行",
+                    text = "反代没有在运行",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF8A6D00),
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(10.dp)
+                    color = Color(0xFFB91C1C)
                 )
             }
-            Button(
-                onClick = onRestart,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("重启反代")
+
+            if (showInputArea) {
+                OutlinedTextField(
+                    value = draftCommand,
+                    onValueChange = { next ->
+                        draftCommand = next
+                        showTooLongError =
+                            next.toByteArray(Charsets.UTF_8).size > SettingsRepository.TAVERN_COMMAND_MAX_BYTES
+                    },
+                    placeholder = { Text("在这里输入你的酒馆启动指令") },
+                    supportingText = {
+                        Text(
+                            text = if (showTooLongError) {
+                                "指令过长，请缩短后再保存。"
+                            } else {
+                                "请填写已在 Termux 验证的酒馆启动指令。请勿填写密码或密钥。"
+                            },
+                            color = if (showTooLongError) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    },
+                    isError = showTooLongError,
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val tooLong = draftCommand.toByteArray(Charsets.UTF_8).size >
+                                SettingsRepository.TAVERN_COMMAND_MAX_BYTES
+                            if (tooLong) {
+                                showTooLongError = true
+                            } else if (onSaveTavernCommand(draftCommand)) {
+                                showTooLongError = false
+                                isEditing = false
+                            }
+                        },
+                        enabled = draftCommand.isNotBlank() && !uiState.tavernLaunchBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("保存指令")
+                    }
+                    if (savedCommand.isNotEmpty() && isEditing) {
+                        OutlinedButton(
+                            onClick = {
+                                draftCommand = savedCommand
+                                showTooLongError = false
+                                isEditing = false
+                            },
+                            enabled = !uiState.tavernLaunchBusy,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("取消修改")
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = savedCommand,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                Text(
+                    text = "请填写已在 Termux 验证的酒馆启动指令。请勿填写密码或密钥。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            draftCommand = savedCommand
+                            showTooLongError = false
+                            isEditing = true
+                        },
+                        enabled = !uiState.tavernLaunchBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("修改指令")
+                    }
+                    OutlinedButton(
+                        onClick = { showClearConfirm = true },
+                        enabled = !uiState.tavernLaunchBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("清除指令")
+                    }
+                }
             }
+
+            if (savedCommand.isNotEmpty()) {
+                Button(
+                    onClick = onLaunchTavernAndProxy,
+                    enabled = !isEditing && !uiState.tavernLaunchBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (uiState.tavernLaunchBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text("启动酒馆和反代")
+                }
+            }
+
+            uiState.tavernStatusText?.let { statusText ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            uiState.proxyLaunchStatusText?.let { proxyStatusText ->
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = proxyStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (isConfirmedOffline) {
+                Surface(
+                    color = Color(0xFFFFF4D6),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "反代服务运行时必须保持VPN开启且持续运行",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF8A6D00),
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                Button(
+                    onClick = onRestart,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("重启反代")
+                }
+            }
+
             TextButton(
                 onClick = { TermuxBridge.openTermux(context) },
                 modifier = Modifier.align(Alignment.End)
