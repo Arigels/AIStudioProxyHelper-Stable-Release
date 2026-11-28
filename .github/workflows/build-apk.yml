@@ -132,12 +132,15 @@ jobs:
           test -n "$apksigner"
           certs=$("$apksigner" verify --print-certs "$apk")
           printf '%s\n' "$certs"
-          actual=$(printf '%s\n' "$certs" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p')
+          actual=$(printf '%s\n' "$certs" |
+            sed -nE 's/^(Signer #[0-9]+|V[0-9]+(\.[0-9]+)? Signer( #[0-9]+)?:) certificate SHA-256 digest: ([[:xdigit:]]{64})$/\4/p' |
+            tr '[:lower:]' '[:upper:]' | sort -u)
           expected=85C4C6C76F8B0D10FC986C265B78E465E367E7DFBE12BD1D7F4AD38D9AFBB678
-          if [[ "${actual^^}" != "$expected" ]]; then
+          if [[ "$actual" != "$expected" ]]; then
             echo "::error::APK signer does not match the v2.1 release signer"
             exit 1
           fi
+          printf 'Verified signing certificate SHA-256: %s\n' "$actual"
           sha256sum "$apk"
 
       - name: Prepare APK artifact
