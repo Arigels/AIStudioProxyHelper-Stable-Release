@@ -215,21 +215,24 @@ class _AttemptSummaryTracker:
         if self.settled:
             return
         self.settled = True
-        record_fn = getattr(self.rotator, "record_last_request", None)
-        if not callable(record_fn):
+        try:
+            record_fn = getattr(self.rotator, "record_last_request", None)
+            if not callable(record_fn):
+                return
+            completed_mono = time.monotonic()
+            duration_ms = max(0, round((completed_mono - self.start_mono) * 1000))
+            record_fn(
+                self.account_id,
+                status=status,
+                duration_ms=duration_ms,
+                error_type=error_type,
+                usage=usage,
+                expected_cookie_id=self.cookie_id,
+                expected_epoch=self.expected_epoch,
+                completed_mono=completed_mono,
+            )
+        except Exception:
             return
-        completed_mono = time.monotonic()
-        duration_ms = max(0, round((completed_mono - self.start_mono) * 1000))
-        record_fn(
-            self.account_id,
-            status=status,
-            duration_ms=duration_ms,
-            error_type=error_type,
-            usage=usage,
-            expected_cookie_id=self.cookie_id,
-            expected_epoch=self.expected_epoch,
-            completed_mono=completed_mono,
-        )
 
     def settle_success(self, usage: dict[str, object] | None = None) -> None:
         self._record(status="success", error_type=None, usage=usage)
@@ -241,44 +244,48 @@ class _AttemptSummaryTracker:
         if isinstance(exc, StaleSessionError):
             self.suppress()
             return
-        self._record(
-            status="failure",
-            error_type=_classify_attempt_error_type(exc),
-            usage=None,
-        )
+        try:
+            error_type = _classify_attempt_error_type(exc)
+        except Exception:
+            self.suppress()
+            return
+        self._record(status="failure", error_type=error_type, usage=None)
 
 
 def _start_attempt_tracker(
     request_ctx: SessionContext | None,
 ) -> _AttemptSummaryTracker | None:
     """仅当尝试已绑定明确且当前有效的账号时启动单次摘要观测。"""
-    if request_ctx is None or not request_ctx.auth_file:
+    try:
+        if request_ctx is None or not request_ctx.auth_file:
+            return None
+        rotator = runtime_state.rotator
+        if rotator is None:
+            return None
+        account, account_id = _request_account(request_ctx)
+        if (
+            account is None
+            or account_id is None
+            or not bool(getattr(account, "enabled", True))
+            or not _is_request_generation_current(request_ctx)
+        ):
+            return None
+        get_epoch = getattr(rotator, "get_summary_epoch", None)
+        raw_epoch = get_epoch(account_id) if callable(get_epoch) else 0
+        expected_epoch = (
+            raw_epoch
+            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool)
+            else 0
+        )
+        return _AttemptSummaryTracker(
+            account_id=account_id,
+            cookie_id=request_ctx.cookie_id or "",
+            expected_epoch=expected_epoch,
+            start_mono=time.monotonic(),
+            rotator=rotator,
+        )
+    except Exception:
         return None
-    rotator = runtime_state.rotator
-    if rotator is None:
-        return None
-    account, account_id = _request_account(request_ctx)
-    if (
-        account is None
-        or account_id is None
-        or not bool(getattr(account, "enabled", True))
-        or not _is_request_generation_current(request_ctx)
-    ):
-        return None
-    get_epoch = getattr(rotator, "get_summary_epoch", None)
-    raw_epoch = get_epoch(account_id) if callable(get_epoch) else 0
-    expected_epoch = (
-        raw_epoch
-        if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool)
-        else 0
-    )
-    return _AttemptSummaryTracker(
-        account_id=account_id,
-        cookie_id=request_ctx.cookie_id or "",
-        expected_epoch=expected_epoch,
-        start_mono=time.monotonic(),
-        rotator=rotator,
-    )
 
 
 def _is_prepared_binding_current(prepared: PreparedRequest) -> bool:
@@ -961,7 +968,6 @@ async def _do_generate_content(
             )
             request_ctx = effective_ctx
             _request_account(request_ctx)
-            attempt_tracker = _start_attempt_tracker(request_ctx)
             logger.info(
                 "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
                 normalized.model,
@@ -979,9 +985,8 @@ async def _do_generate_content(
                 ctx=effective_ctx,
             )
             request_ctx = prepared.ctx or effective_ctx
-            if attempt_tracker is None:
-                attempt_tracker = _start_attempt_tracker(request_ctx)
             auth_manager.current_prepared = prepared
+            attempt_tracker = _start_attempt_tracker(request_ctx)
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
             )
@@ -1413,7 +1418,6 @@ def _build_gemini_streaming_response(
                     )
                     request_ctx = effective_ctx
                     _request_account(request_ctx)
-                    attempt_tracker = _start_attempt_tracker(request_ctx)
                     force_recreate = auth_manager.force_recreate_signer
                     auth_manager.force_recreate_signer = False
                     prepared = await _prepare_content_request(
@@ -1424,9 +1428,8 @@ def _build_gemini_streaming_response(
                         ctx=effective_ctx,
                     )
                     request_ctx = prepared.ctx or effective_ctx
-                    if attempt_tracker is None:
-                        attempt_tracker = _start_attempt_tracker(request_ctx)
                     auth_manager.current_prepared = prepared
+                    attempt_tracker = _start_attempt_tracker(request_ctx)
                     async with aclosing(
                         client.stream_generate_content(
                             model=normalized.model, prepared=prepared

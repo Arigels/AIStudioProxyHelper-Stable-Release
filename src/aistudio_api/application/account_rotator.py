@@ -79,7 +79,10 @@ def _extract_non_negative_token(
     if isinstance(raw, str):
         stripped = raw.strip()
         if stripped.isdigit():
-            return int(stripped)
+            try:
+                return int(stripped)
+            except ValueError:
+                return None
     return None
 
 
