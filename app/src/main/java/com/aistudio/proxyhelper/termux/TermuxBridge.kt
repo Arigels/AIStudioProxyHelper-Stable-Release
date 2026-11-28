@@ -1,7 +1,6 @@
 package com.aistudio.proxyhelper.termux
 
 import android.app.Activity
-import android.app.DownloadManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -12,7 +11,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.aistudio.proxyhelper.data.ProxySettings
@@ -124,7 +122,8 @@ object TermuxBridge {
             "echo \"PYVER=\$(python -V 2>&1 || echo MISSING)\"; " +
             "echo \"UV=\$(command -v uv || echo MISSING)\""
 
-    private const val APK_RELEASE = "https://github.com/termux/termux-app/releases/download/v0.118.3/"
+    private const val TERMUX_APK_URL =
+        "https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_universal.apk"
     const val URL_UPSTREAM_REPO = "https://github.com/DeconstructedCube/aistudio-api"
     const val URL_AISTUDIO = "https://aistudio.google.com/"
 
@@ -344,35 +343,9 @@ object TermuxBridge {
     }
 
     fun downloadTermux(context: Context) {
-        val abi = if ("arm64-v8a" in Build.SUPPORTED_ABIS) "arm64-v8a" else "universal"
-        val name = "termux-app_v0.118.3+github-debug_$abi.apk"
-        val app = context.applicationContext
-        val failed = { Toast.makeText(app, "Termux 下载失败。请检查网络后重试。", Toast.LENGTH_LONG).show() }
-        runCatching {
-            val manager = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val request = DownloadManager.Request(Uri.parse(APK_RELEASE + name.replace("+", "%2B")))
-                .setTitle(name)
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            val filename = "Termux-${System.currentTimeMillis()}-$abi.apk"
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-            } else {
-                request.setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, filename)
-            }
-            val id = manager.enqueue(request)
-            val receiver = object : android.content.BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) {
-                    if (intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
-                    app.unregisterReceiver(this)
-                    manager.query(DownloadManager.Query().setFilterById(id))?.use {
-                        if (it.moveToFirst() && it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_FAILED) failed()
-                    }
-                }
-            }
-            androidx.core.content.ContextCompat.registerReceiver(app, receiver,
-                android.content.IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
-        }.onFailure { failed() }
+        if (!openUrl(context, TERMUX_APK_URL)) {
+            Toast.makeText(context, "无法打开下载链接，请检查是否安装浏览器。", Toast.LENGTH_LONG).show()
+        }
     }
 
     fun copyToClipboard(context: Context, label: String, text: String) {
