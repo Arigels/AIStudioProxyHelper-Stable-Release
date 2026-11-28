@@ -79,9 +79,26 @@ class AccountService:
         logger.debug("激活账号会话: %s (%s)", account_id, account.name)
         return account
 
+    def _invalidate_last_request(self, account_id: str) -> None:
+        if not account_id:
+            return
+        from aistudio_api.api.state import runtime_state
+        from aistudio_api.application.account_rotator import (
+            invalidate_rotator_last_request_for_store,
+        )
+
+        rotator = getattr(runtime_state, "rotator", None)
+        invalidate_fn = getattr(rotator, "invalidate_last_request", None)
+        if callable(invalidate_fn) and getattr(rotator, "_store", None) is not self._store:
+            invalidate_fn(account_id)
+        invalidate_rotator_last_request_for_store(self._store, account_id)
+
     def delete_account(self, account_id: str) -> bool:
         """删除账号。"""
-        return self._store.delete_account(account_id)
+        deleted = self._store.delete_account(account_id)
+        if deleted:
+            self._invalidate_last_request(account_id)
+        return deleted
 
     def update_account(self, account_id: str, name: str) -> AccountMeta | None:
         """更新账号名称。"""
@@ -285,7 +302,7 @@ class AccountService:
         notes: str = "",
     ) -> AccountMeta:
         """从 Cookie 存储状态保存新账号。"""
-        return self._store.save_account(
+        account = self._store.save_account(
             name=name,
             email=email,
             storage_state=storage_state,
@@ -297,6 +314,8 @@ class AccountService:
             group=group,
             notes=notes,
         )
+        self._invalidate_last_request(account.id)
+        return account
 
     def batch_import_accounts(
         self,
@@ -324,6 +343,7 @@ class AccountService:
                 cookie_id=cookie_id,
                 tier=tier,
             )
+            self._invalidate_last_request(account.id)
             imported.append(account)
 
         if not self.get_active_account() and imported:
@@ -338,7 +358,12 @@ class AccountService:
         self, account_id: str, enabled: bool | None = None
     ) -> AccountMeta | None:
         """切换账号的启用/禁用状态。"""
-        return self._store.toggle_account_enabled(account_id, enabled)
+        before = self._store.get_account(account_id)
+        was_enabled = before.enabled if before is not None else None
+        updated = self._store.toggle_account_enabled(account_id, enabled)
+        if updated is not None and (not updated.enabled or was_enabled is False):
+            self._invalidate_last_request(updated.id)
+        return updated
 
     def update_account_group(self, account_id: str, group: str) -> AccountMeta | None:
         """更新账号所属分组。"""
@@ -354,7 +379,12 @@ class AccountService:
 
     def batch_toggle_group(self, group: str, enabled: bool) -> list[AccountMeta]:
         """按分组批量切换使能状态。"""
-        return self._store.batch_toggle_group(group, enabled)
+        prev_enabled = {a.id: a.enabled for a in self._store.list_accounts()}
+        updated = self._store.batch_toggle_group(group, enabled)
+        for acc in updated:
+            if not acc.enabled or prev_enabled.get(acc.id) is False:
+                self._invalidate_last_request(acc.id)
+        return updated
 
     def list_presets(self) -> list[AccountPreset]:
         """列出所有预设方案。"""
@@ -380,4 +410,11 @@ class AccountService:
         self, preset_id: str
     ) -> tuple[AccountPreset, list[str], list[str]]:
         """一键应用预设方案。"""
-        return self._store.apply_preset(preset_id)
+        prev_enabled = {a.id: a.enabled for a in self._store.list_accounts()}
+        preset, enabled_ids, disabled_ids = self._store.apply_preset(preset_id)
+        for acc_id in disabled_ids:
+            self._invalidate_last_request(acc_id)
+        for acc_id in enabled_ids:
+            if prev_enabled.get(acc_id) is False:
+                self._invalidate_last_request(acc_id)
+        return preset, enabled_ids, disabled_ids

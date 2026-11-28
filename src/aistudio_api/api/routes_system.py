@@ -164,10 +164,20 @@ async def get_rotation_status(
             "accounts": {},
         }
 
+    accounts = rotator.get_all_stats()
+    get_last_req = getattr(rotator, "get_last_request", None)
+    if callable(get_last_req):
+        for account_id, account_stats in accounts.items():
+            if isinstance(account_stats, dict):
+                summary = get_last_req(account_id)
+                account_stats["last_request"] = (
+                    summary if isinstance(summary, dict) else None
+                )
+
     return {
         "enabled": True,
         "mode": "sticky",
-        "accounts": rotator.get_all_stats(),
+        "accounts": accounts,
     }
 
 

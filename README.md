@@ -425,3 +425,9 @@ bash waa-signer/build.sh --test
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 许可协议开源。
+
+### 维护版来源与改动说明
+
+- **直接上游**：<https://github.com/DeconstructedCube/aistudio-api>（固定基线提交 `c770aaf3c76a10dbcd6584d033bb76ffa80ccd27`）
+- **原仓库**：<https://github.com/chrysoljq/aistudio-api>
+- **本版改动**：保留上游协议声明、借物表与致谢及既有调度/鉴权行为，新增进程内按账号最近一次已结束 Gemini 生成尝试摘要（`last_request`），并通过现有 `GET /rotation` 接口的 `accounts[account_id].last_request` 字段提供给客户端。

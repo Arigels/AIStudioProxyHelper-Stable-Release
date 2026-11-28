@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -154,6 +155,130 @@ def _record_request_rotator_event(
     ):
         return
     record_rotator_event(event, model=model, usage=usage, account_id=account_id)
+
+
+_SummaryErrorType = Literal["rate_limited", "auth", "transport", "cancelled", "other"]
+
+
+def _classify_attempt_error_type(exc: BaseException) -> _SummaryErrorType:
+    """按既有错误分类与终止状态映射单次尝试的摘要 error_type。"""
+    if isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+        return "cancelled"
+    if isinstance(exc, UsageLimitExceeded):
+        return "rate_limited"
+    if isinstance(exc, AuthError):
+        return "auth"
+    if is_transport_error(exc) or isinstance(exc, TimeoutError):
+        return "transport"
+    if isinstance(exc, RequestError):
+        if exc.status == 429:
+            return "rate_limited"
+        if exc.status in (401, 403):
+            return "auth"
+        if exc.status == 499:
+            return "cancelled"
+        return "other"
+    if isinstance(exc, HTTPException):
+        if exc.status_code == 429:
+            return "rate_limited"
+        if exc.status_code in (401, 403):
+            return "auth"
+        if exc.status_code == 499:
+            return "cancelled"
+        if exc.status_code == 502:
+            return "transport"
+        return "other"
+    return "other"
+
+
+@dataclass(slots=True)
+class _AttemptSummaryTracker:
+    """单次 Gemini 生成尝试的观测记录器，保证最多结算一次。"""
+
+    account_id: str
+    cookie_id: str
+    expected_epoch: int
+    start_mono: float
+    rotator: object
+    settled: bool = False
+
+    def suppress(self) -> None:
+        self.settled = True
+
+    def _record(
+        self,
+        *,
+        status: Literal["success", "failure"],
+        error_type: _SummaryErrorType | None,
+        usage: dict[str, object] | None,
+    ) -> None:
+        if self.settled:
+            return
+        self.settled = True
+        record_fn = getattr(self.rotator, "record_last_request", None)
+        if not callable(record_fn):
+            return
+        completed_mono = time.monotonic()
+        duration_ms = max(0, round((completed_mono - self.start_mono) * 1000))
+        record_fn(
+            self.account_id,
+            status=status,
+            duration_ms=duration_ms,
+            error_type=error_type,
+            usage=usage,
+            expected_cookie_id=self.cookie_id,
+            expected_epoch=self.expected_epoch,
+            completed_mono=completed_mono,
+        )
+
+    def settle_success(self, usage: dict[str, object] | None = None) -> None:
+        self._record(status="success", error_type=None, usage=usage)
+
+    def settle_failure(self, *, error_type: _SummaryErrorType) -> None:
+        self._record(status="failure", error_type=error_type, usage=None)
+
+    def settle_exception(self, exc: BaseException) -> None:
+        if isinstance(exc, StaleSessionError):
+            self.suppress()
+            return
+        self._record(
+            status="failure",
+            error_type=_classify_attempt_error_type(exc),
+            usage=None,
+        )
+
+
+def _start_attempt_tracker(
+    request_ctx: SessionContext | None,
+) -> _AttemptSummaryTracker | None:
+    """仅当尝试已绑定明确且当前有效的账号时启动单次摘要观测。"""
+    if request_ctx is None or not request_ctx.auth_file:
+        return None
+    rotator = runtime_state.rotator
+    if rotator is None:
+        return None
+    account, account_id = _request_account(request_ctx)
+    if (
+        account is None
+        or account_id is None
+        or not bool(getattr(account, "enabled", True))
+        or not _is_request_generation_current(request_ctx)
+    ):
+        return None
+    get_epoch = getattr(rotator, "get_summary_epoch", None)
+    raw_epoch = get_epoch(account_id) if callable(get_epoch) else 0
+    expected_epoch = (
+        raw_epoch
+        if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool)
+        else 0
+    )
+    return _AttemptSummaryTracker(
+        account_id=account_id,
+        cookie_id=request_ctx.cookie_id or "",
+        expected_epoch=expected_epoch,
+        start_mono=time.monotonic(),
+        rotator=rotator,
+    )
 
 
 def _is_prepared_binding_current(prepared: PreparedRequest) -> bool:
@@ -825,6 +950,7 @@ async def _do_generate_content(
             break
         normalized = None
         request_ctx: SessionContext | None = None
+        attempt_tracker: _AttemptSummaryTracker | None = None
         try:
             normalized = normalize_gemini_request(req, model_path)
             ensured_ctx = await ensure_active_account(attempt, model=model_path)
@@ -835,6 +961,7 @@ async def _do_generate_content(
             )
             request_ctx = effective_ctx
             _request_account(request_ctx)
+            attempt_tracker = _start_attempt_tracker(request_ctx)
             logger.info(
                 "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
                 normalized.model,
@@ -852,6 +979,8 @@ async def _do_generate_content(
                 ctx=effective_ctx,
             )
             request_ctx = prepared.ctx or effective_ctx
+            if attempt_tracker is None:
+                attempt_tracker = _start_attempt_tracker(request_ctx)
             auth_manager.current_prepared = prepared
             output = await client.generate_content(
                 model=normalized.model, prepared=prepared
@@ -872,6 +1001,8 @@ async def _do_generate_content(
                 request_ctx=request_ctx,
                 usage=output.usage,
             )
+            if attempt_tracker is not None:
+                attempt_tracker.settle_success(usage=output.usage)
             runtime_state.record(
                 normalized.model,
                 "success",
@@ -902,7 +1033,13 @@ async def _do_generate_content(
                 modelVersion=normalized.model,
                 responseId=output.response_id or None,
             )
-        except Exception as exc:
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                if attempt_tracker is not None:
+                    attempt_tracker.settle_failure(error_type="cancelled")
+                raise
+            if attempt_tracker is not None:
+                attempt_tracker.settle_exception(exc)
             last_error = exc
             if isinstance(exc, AuthError) and not isinstance(
                 exc,
@@ -931,6 +1068,9 @@ async def _do_generate_content(
                 auth_manager.pinned_ctx = None
                 continue
             raise
+        finally:
+            if attempt_tracker is not None and not attempt_tracker.settled:
+                attempt_tracker.settle_failure(error_type="other")
 
     # 耗尽预算时保留最后一次故障类型，不能统一伪装成配额耗尽。
     error = last_error or TransportError("Request retry budget exhausted.")
@@ -1260,6 +1400,7 @@ def _build_gemini_streaming_response(
                 latest_response_id = None
                 buffered_thought_sig = None
                 saw_terminal_finish_reason = False
+                attempt_tracker: _AttemptSummaryTracker | None = None
                 try:
                     normalized = normalize_gemini_request(req, model_path)
                     ensured_ctx = await ensure_active_account(
@@ -1272,6 +1413,7 @@ def _build_gemini_streaming_response(
                     )
                     request_ctx = effective_ctx
                     _request_account(request_ctx)
+                    attempt_tracker = _start_attempt_tracker(request_ctx)
                     force_recreate = auth_manager.force_recreate_signer
                     auth_manager.force_recreate_signer = False
                     prepared = await _prepare_content_request(
@@ -1282,6 +1424,8 @@ def _build_gemini_streaming_response(
                         ctx=effective_ctx,
                     )
                     request_ctx = prepared.ctx or effective_ctx
+                    if attempt_tracker is None:
+                        attempt_tracker = _start_attempt_tracker(request_ctx)
                     auth_manager.current_prepared = prepared
                     async with aclosing(
                         client.stream_generate_content(
@@ -1402,8 +1546,16 @@ def _build_gemini_streaming_response(
                         )
                     auth_manager.current_prepared = None
                     stream_completed = True
+                    if attempt_tracker is not None:
+                        attempt_tracker.settle_success(usage=final_usage)
                     break
-                except Exception as exc:
+                except BaseException as exc:
+                    if not isinstance(exc, Exception):
+                        if attempt_tracker is not None:
+                            attempt_tracker.settle_failure(error_type="cancelled")
+                        raise
+                    if attempt_tracker is not None:
+                        attempt_tracker.settle_exception(exc)
                     last_stream_error = exc
                     if (
                         isinstance(exc, AuthError)
@@ -1440,6 +1592,9 @@ def _build_gemini_streaming_response(
                         auth_manager.pinned_ctx = None
                         continue
                     raise
+                finally:
+                    if attempt_tracker is not None and not attempt_tracker.settled:
+                        attempt_tracker.settle_failure(error_type="other")
 
             if not stream_completed and last_stream_error is not None:
                 raise last_stream_error

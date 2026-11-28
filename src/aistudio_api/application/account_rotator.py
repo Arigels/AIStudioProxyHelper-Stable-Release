@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+from weakref import WeakSet
 from zoneinfo import ZoneInfo
 
 from aistudio_api.config import resolve_rotator_state_file, settings
@@ -59,6 +61,52 @@ def normalize_model_key(model: str | None) -> str | None:
     if not model:
         return None
     return normalize_model_name(model)
+
+
+def _extract_non_negative_token(
+    usage: dict[str, object] | None, key: str
+) -> int | None:
+    """仅接受上游明确报告的非负整数 token 数（含 0），缺失或无效返回 None。"""
+    if not isinstance(usage, dict):
+        return None
+    raw = usage.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() and raw >= 0 else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _AccountLastRequest:
+    """进程内单账号最近一次已结束 Gemini 生成尝试摘要（仅内存持有，不落盘）。"""
+
+    completed_at: str
+    status: Literal["success", "failure"]
+    duration_ms: int
+    error_type: Literal["rate_limited", "auth", "transport", "cancelled", "other"] | None
+    input_tokens: int | None
+    output_tokens: int | None
+    cached_tokens: int | None
+    completed_mono: float
+    seq: int
+
+    def to_public_dict(self) -> dict[str, object]:
+        return {
+            "completed_at": self.completed_at,
+            "status": self.status,
+            "duration_ms": self.duration_ms,
+            "error_type": self.error_type,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
+        }
 
 
 @dataclass(slots=True)
@@ -460,6 +508,12 @@ class AccountRotator:
         self._lock = asyncio.Lock()
         self._last_saved_time: float = 0.0
         self._save_task: asyncio.Task[None] | None = None
+        self._summary_lock = threading.RLock()
+        self._last_requests: dict[str, _AccountLastRequest] = {}
+        self._summary_epochs: dict[str, int] = {}
+        self._summary_epoch_counter: int = 0
+        self._last_request_seq: int = 0
+        _rotator_instances.add(self)
         self.load_state()
         self.cleanup_ghost_accounts()
         for account in self._store.list_accounts():
@@ -907,8 +961,109 @@ class AccountRotator:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self.save_state()
 
+    def get_summary_epoch(self, account_id: str) -> int:
+        """返回账号当前进程内摘要版本标识，用于阻止旧在途尝试回填。"""
+        with self._summary_lock:
+            return self._summary_epochs.get(account_id, 0)
+
+    def invalidate_last_request(self, account_id: str) -> None:
+        """作废账号的最近请求摘要并递增进程内版本标识。"""
+        if not account_id:
+            return
+        with self._summary_lock:
+            self._last_requests.pop(account_id, None)
+            self._summary_epoch_counter += 1
+            self._summary_epochs[account_id] = self._summary_epoch_counter
+
+    def record_last_request(
+        self,
+        account_id: str,
+        *,
+        status: Literal["success", "failure"],
+        duration_ms: int,
+        error_type: Literal[
+            "rate_limited", "auth", "transport", "cancelled", "other"
+        ]
+        | None = None,
+        usage: dict[str, object] | None = None,
+        expected_cookie_id: str | None = None,
+        expected_epoch: int | None = None,
+        completed_mono: float | None = None,
+        completed_at_utc: datetime | None = None,
+    ) -> bool:
+        """记录账号最近一次已结束 Gemini 生成尝试的进程内摘要。"""
+        if not account_id:
+            return False
+        resolved_error_type: (
+            Literal["rate_limited", "auth", "transport", "cancelled", "other"] | None
+        )
+        if status == "success":
+            resolved_error_type = None
+        else:
+            resolved_error_type = error_type or "other"
+        safe_duration_ms = max(0, int(duration_ms))
+        now_mono = time.monotonic() if completed_mono is None else float(completed_mono)
+        now_utc = (
+            datetime.now(UTC)
+            if completed_at_utc is None
+            else completed_at_utc.astimezone(UTC)
+        )
+        completed_at = now_utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        input_tokens = _extract_non_negative_token(usage, "prompt_tokens")
+        output_tokens = _extract_non_negative_token(usage, "completion_tokens")
+        cached_tokens = _extract_non_negative_token(usage, "cached_tokens")
+
+        with self._summary_lock:
+            account = self._store.get_account(account_id)
+            if account is None or not bool(getattr(account, "enabled", True)):
+                return False
+            actual_cookie_id = getattr(account, "cookie_id", None)
+            if expected_cookie_id is not None and (
+                (isinstance(actual_cookie_id, str) or actual_cookie_id is None)
+                and (actual_cookie_id or "") != (expected_cookie_id or "")
+            ):
+                return False
+            current_epoch = self._summary_epochs.get(account_id, 0)
+            if expected_epoch is not None and current_epoch != expected_epoch:
+                return False
+            self._last_request_seq += 1
+            seq = self._last_request_seq
+            existing = self._last_requests.get(account_id)
+            if existing is not None and (now_mono, seq) < (
+                existing.completed_mono,
+                existing.seq,
+            ):
+                return False
+            self._last_requests[account_id] = _AccountLastRequest(
+                completed_at=completed_at,
+                status=status,
+                duration_ms=safe_duration_ms,
+                error_type=resolved_error_type,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+                completed_mono=now_mono,
+                seq=seq,
+            )
+            return True
+
+    def get_last_request(self, account_id: str) -> dict[str, object] | None:
+        """读取指定账号最近一次已结束 Gemini 请求摘要。"""
+        if not account_id:
+            return None
+        with self._summary_lock:
+            account = self._store.get_account(account_id)
+            if account is None or not bool(getattr(account, "enabled", True)):
+                self._last_requests.pop(account_id, None)
+                return None
+            summary = self._last_requests.get(account_id)
+            if summary is None:
+                return None
+            return summary.to_public_dict()
+
     def remove_account(self, account_id: str) -> None:
         self._stats.pop(account_id, None)
+        self.invalidate_last_request(account_id)
         self.save_state()
 
     def cleanup_ghost_accounts(self) -> list[str]:
@@ -919,6 +1074,7 @@ class AccountRotator:
         ]
         for gid in ghost_ids:
             self._stats.pop(gid, None)
+            self.invalidate_last_request(gid)
         if ghost_ids:
             logger.info(
                 "清理已删除账号残留状态: count=%d, ids=%s", len(ghost_ids), ghost_ids
@@ -927,7 +1083,17 @@ class AccountRotator:
         return ghost_ids
 
 
+_rotator_instances: WeakSet[AccountRotator] = WeakSet()
 _rotator: AccountRotator | None = None
+
+
+def invalidate_rotator_last_request_for_store(
+    store: AccountStore, account_id: str
+) -> None:
+    """使关联指定 AccountStore 的全部调度器实例作废账号最近请求摘要。"""
+    for rotator in list(_rotator_instances):
+        if getattr(rotator, "_store", None) is store:
+            rotator.invalidate_last_request(account_id)
 
 
 def init_rotator(account_store: AccountStore) -> AccountRotator:
