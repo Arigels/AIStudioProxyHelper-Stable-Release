@@ -1,11 +1,13 @@
 package com.aistudio.proxyhelper.data
 
+internal const val DEFAULT_PROXY_REPO_URL = "https://github.com/Arigels/AIStudioProxyHelper-Stable-Release.git"
+
 data class ProxySettings(
     val port: Int = 8080,
     val proxyUrl: String = "",
     val webPassword: String = "",
     val installDir: String = "\$HOME/aistudio-api",
-    val repoUrl: String = "https://github.com/DeconstructedCube/aistudio-api.git",
+    val repoUrl: String = DEFAULT_PROXY_REPO_URL,
     val apiTestKey: String = "aistudio-api"
 ) {
     val localBaseUrl: String

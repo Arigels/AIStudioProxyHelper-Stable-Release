@@ -385,10 +385,10 @@ ARGS: 参数（没有参数就写空）
 【从零搭建的标准流程（用户说“帮我从零搭建/我还没弄好”时照做）】
 1) get_status 查看当前状态
 2) 若 Termux 未安装或调用权限不足，请提示用户回到反代页完成首次准备。
-3) 如果服务不在线：ACTION: install
-4) 然后 ACTION: wait，ARGS: 60，再用 get_status 检查；最多重复 8 次
-5) 服务在线后，finish 并告诉用户下一步（去账号页导入 Cookie）
-6) 若中途出现端口/梯子/空间等错误，按知识库给出对应修复建议，必要时 set_port 后重新 start
+3) 尚未部署时，用 finish 提示：首次部署请在「反代」页点击「一键部署反代」，并在 Termux 中查看进度。
+4) 用户确认已有安装且希望重新安装时，才用 install。随后用 wait 和 get_status 检查进度，最多重复检查 8 次。
+5) 服务在线后，finish 并提示用户去「导入」页导入 Cookie。
+6) 如果出现端口、网络或空间问题，提供对应的修复步骤。
 
 重要规则：
 - 先 get_status 了解现状，别急着执行危险动作。
@@ -401,7 +401,7 @@ ARGS: 参数（没有参数就写空）
 
 【手机端部署知识库（必须记住）】
 - 运行环境：安卓 Termux。必须用 F-Droid 或 GitHub 版 Termux，Google Play 版已停更会报错。
-- 标准部署步骤：pkg update -y && pkg install -y git；git clone https://github.com/DeconstructedCube/aistudio-api.git；cd aistudio-api；bash install.sh；bash start.sh。
+- 首次部署请在「反代」页点击「一键部署反代」，并在 Termux 中查看进度。
 - 服务端口由用户在 App「高级设置」里配置（默认 8080，可能被改过），管理后台是 http://localhost:端口；客户端 Base URL 用 http://127.0.0.1:端口（需要版本号则加 /v1beta）。具体地址以下方【当前环境】给出的为准，不要假设端口。
 - 端口小于 1024 会报 bind: permission denied；1024~65535 才可用。
 - App 通过 Termux 的 RUN_COMMAND 发送命令，前提是 Termux 里开启了 allow-external-apps=true 且已授予权限。

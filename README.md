@@ -133,6 +133,33 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
 
 ---
 
+## 已有 Termux 反代如何升级
+
+请从本仓库的 Releases 下载 APK。覆盖安装或卸载重装反代助手都不会更新 Termux 中已有的反代。要使用最近请求统计，请先备份，再按下面的步骤更新 Termux 反代。
+
+正式 APK 在[本仓库的 Releases](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/releases)。维护版来自本仓库的 [termux-server 分支](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/tree/termux-server)，固定提交为 [ac9c16467a4ac46761a7bd12c664003c0de14657](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/commit/ac9c16467a4ac46761a7bd12c664003c0de14657)。
+
+1. **备份旧实例。** 记下实际运行目录、启动命令和端口，按原有方式停止旧服务。将整个反代目录及实际生效的 `.env`、`config.yaml` 和 `data/` 备份到 Termux 私有目录。`data/` 可能包含 `accounts/`、`registry.json`、`presets.json`、`stats.json` 和 `rotator_state.json`。如设置过 `AISTUDIO_CONFIG_FILE`、`AISTUDIO_DATA_DIR`、`AISTUDIO_ACCOUNTS_DIR`、`AISTUDIO_AUTH_FILE`、`AISTUDIO_STATS_FILE` 或 `AISTUDIO_ROTATOR_STATE_FILE`，也备份它们实际指向的文件或目录。
+2. **在新目录安装维护版。** 以下命令使用 Termux HOME 下的 `aistudio-api-v2-test`。如果该目录已经存在，请先选择另一个未使用的目录并相应调整命令。
+
+   ```bash
+   commit=ac9c16467a4ac46761a7bd12c664003c0de14657
+   target="$HOME/aistudio-api-v2-test"
+   [ ! -e "$target" ] && [ ! -L "$target" ] &&
+     git clone --single-branch --branch termux-server https://github.com/Arigels/AIStudioProxyHelper-Stable-Release.git "$target" &&
+     cd "$target" &&
+     git merge-base --is-ancestor "$commit" refs/remotes/origin/termux-server &&
+     git checkout --detach "$commit" &&
+     [ "$(git rev-parse HEAD)" = "$commit" ] &&
+     bash install.sh
+   ```
+
+3. **用独立数据和端口试跑。** 从备份复制兼容的 `config.yaml`、`.env` 和数据到新目录。检查配置以及环境变量中的外置路径，使测试实例只读写自己的账号及统计文件。在新目录以空闲端口启动，例如 `bash start.sh --port 18080`。确认该端口的 `GET /health` 返回 `{"status":"ok"}`。使用原有鉴权方式查看 `GET /rotation`，核对账号和配额。发出普通及流式 Gemini 请求后，再确认相应账号出现 `last_request`。
+4. **切换到原端口。** 试跑通过后停止测试实例，确认旧实例也已停止。在新目录按原端口启动，把 App「高级设置」的安装目录和自用启动脚本都指向新目录。用原客户端发一条请求，在「账号」页查看对应账号的最近请求。
+5. **需要时回退。** 停止新实例。如切换期间曾写入旧实例使用的外置文件，先从备份恢复这些文件。将 App 安装目录和自用启动脚本切回旧目录，按原命令和端口启动，并复核 `GET /health` 和 `GET /rotation`。
+
+---
+
 ## 酒馆（SillyTavern）配置
 
 1. 打开酒馆，点左上角插头图标。

@@ -12,8 +12,8 @@ android {
         applicationId = "com.aistudio.proxyhelper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 69
-        versionName = "1.01"
+        versionCode = 70
+        versionName = "2.0"
 
         vectorDrawables {
             useSupportLibrary = true

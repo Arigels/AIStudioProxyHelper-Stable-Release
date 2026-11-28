@@ -16,11 +16,7 @@ class SettingsRepository(context: Context) {
             webPassword = prefs.getString(KEY_WEB_PASSWORD, "") ?: "",
             installDir = prefs.getString(KEY_INSTALL_DIR, "\$HOME/aistudio-api")
                 ?.takeIf { it.isNotBlank() } ?: "\$HOME/aistudio-api",
-            repoUrl = prefs.getString(
-                KEY_REPO_URL,
-                "https://github.com/DeconstructedCube/aistudio-api.git"
-            )?.takeIf { it.isNotBlank() }
-                ?: "https://github.com/DeconstructedCube/aistudio-api.git",
+            repoUrl = resolveRepoUrl(prefs.getString(KEY_REPO_URL, "").orEmpty()),
             apiTestKey = prefs.getString(KEY_API_TEST_KEY, "aistudio-api")
                 ?.takeIf { it.isNotBlank() } ?: "aistudio-api"
         )
@@ -32,12 +28,18 @@ class SettingsRepository(context: Context) {
             .putString(KEY_PROXY_URL, settings.proxyUrl.trim())
             .putString(KEY_WEB_PASSWORD, settings.webPassword.trim())
             .putString(KEY_INSTALL_DIR, settings.installDir.trim().ifBlank { "\$HOME/aistudio-api" })
-            .putString(
-                KEY_REPO_URL,
-                settings.repoUrl.trim().ifBlank { "https://github.com/DeconstructedCube/aistudio-api.git" }
-            )
+            .putString(KEY_REPO_URL, resolveRepoUrl(settings.repoUrl))
             .putString(KEY_API_TEST_KEY, settings.apiTestKey.trim().ifBlank { "aistudio-api" })
             .apply()
+    }
+
+    fun resolveRepoUrl(value: String): String = value.ifBlank {
+        val startedWithCurrentSourcePolicy = prefs.getBoolean(KEY_STARTED_WITH_CURRENT_SOURCE_POLICY, false)
+        if ((hasDeployed || deploySucceeded) && !startedWithCurrentSourcePolicy) {
+            LEGACY_PROXY_REPO_URL
+        } else {
+            DEFAULT_PROXY_REPO_URL
+        }
     }
 
     /** 是否成功发起过安装（用于区分首次安装 / 日常启动）。 */
@@ -62,8 +64,13 @@ class SettingsRepository(context: Context) {
     }
 
     fun beginDeployment(id: String, port: Int) {
-        prefs.edit().putString("deployment_id", id).putInt("deployment_port", port).remove("deployment_signal")
-            .putLong("deployment_time", System.currentTimeMillis()).apply()
+        val edit = prefs.edit().putString("deployment_id", id).putInt("deployment_port", port)
+            .remove("deployment_signal").putLong("deployment_time", System.currentTimeMillis())
+        // 成功记录出现后，仍能区分本版新部署与升级前的老安装。
+        if (!hasDeployed && !deploySucceeded) {
+            edit.putBoolean(KEY_STARTED_WITH_CURRENT_SOURCE_POLICY, true)
+        }
+        edit.apply()
     }
 
     fun endDeployment(completed: Boolean, notify: Boolean = false) {
@@ -207,6 +214,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_WEB_PASSWORD = "web_password"
         private const val KEY_INSTALL_DIR = "install_dir"
         private const val KEY_REPO_URL = "repo_url"
+        private const val KEY_STARTED_WITH_CURRENT_SOURCE_POLICY = "started_with_current_source_policy"
+        private const val LEGACY_PROXY_REPO_URL = "https://github.com/DeconstructedCube/aistudio-api.git"
         private const val KEY_API_TEST_KEY = "api_test_key"
         private const val KEY_HAS_DEPLOYED = "has_deployed"
         private const val KEY_AGENT_BASE_URL = "agent_base_url"

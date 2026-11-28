@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.aistudio.proxyhelper.data.DEFAULT_PROXY_REPO_URL
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.net.LogCollector
@@ -124,7 +125,9 @@ object TermuxBridge {
 
     private const val TERMUX_APK_URL =
         "https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_universal.apk"
-    const val URL_UPSTREAM_REPO = "https://github.com/DeconstructedCube/aistudio-api"
+    private const val MAINTAINED_BRANCH = "termux-server"
+    private const val MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
+    private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
     const val URL_AISTUDIO = "https://aistudio.google.com/"
 
     // 国内可访问的浏览器与扩展下载渠道
@@ -149,12 +152,17 @@ object TermuxBridge {
     const val PACKAGE_LEMUR = "com.lemurbrowser.exts"
 
     /**
-     * Build the exact bash command for each action, matching the official aistudio-api Termux guide.
+     * Build the command shared by Termux dispatch and manual copying.
      */
     fun buildCommand(action: TermuxAction, settings: ProxySettings, restoreRuntime: Boolean = false): String {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val dirExpr = normalizeDirExpr(settings.installDir)
-        val repoQuoted = shellQuote(settings.repoUrl.trim())
+        val repoUrl = settings.repoUrl.trim()
+        val maintainedSource = repoUrl.trimEnd('/').removeSuffix(".git")
+            .equals(DEFAULT_PROXY_REPO_URL.removeSuffix(".git"), ignoreCase = true)
+        val repoQuoted = shellQuote(repoUrl)
+        val maintainedRepo = shellQuote(DEFAULT_PROXY_REPO_URL)
+        val maintainedRef = "refs/remotes/origin/$MAINTAINED_BRANCH"
         val port = settings.port.coerceIn(1024, 65535)
         val proxyFlag = settings.proxyUrl.trim().takeIf { it.isNotBlank() }?.let {
             " --proxy ${shellQuote(it)}"
@@ -162,13 +170,41 @@ object TermuxBridge {
 
         val envExports = buildEnvExports(settings, port)
 
+        val isPinnedInstall = "git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1"
+        val verifyPinnedInstall =
+            "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
+                "[ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $MAINTAINED_COMMIT ] && " +
+                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef"
+        val verifyOrFail = "$verifyPinnedInstall || { echo '[部署] 维护版来源或提交核验失败' >&2; exit 1; }"
+
         val ensureRepoBlock = buildString {
             append("pkg update -y && pkg install -y git && ")
-            append("if [ -d $dirExpr/.git ]; then ")
-            append("cd $dirExpr && (git pull --ff-only || true); ")
+            append("repo=$dirExpr && ")
+            append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done; ")
+            append("if [ -d \"\$repo/.git\" ]; then ")
+            append("if $isPinnedInstall; then $verifyOrFail; ")
+            append("else (git -C \"\$repo\" pull --ff-only || true); fi; ")
             append("else ")
-            append("git clone $repoQuoted $dirExpr && cd $dirExpr; ")
-            append("fi")
+            if (maintainedSource && action == TermuxAction.INSTALL_AND_START) {
+                // 在目标目录旁完成检出和核验，再以不覆盖的方式放入正式目录。
+                append("[ ! -e \"\$repo\" ] && [ ! -L \"\$repo\" ] || ")
+                append("{ echo '[部署] 目标目录已存在，请使用原安装或选择新的安装目录' >&2; exit 1; }; ")
+                append("(parent=\$(dirname -- \"\$repo\") && mkdir -p -- \"\$parent\" && ")
+                append("stage=\$(mktemp -d -- \"\$parent/.aistudio-deploy.XXXXXXXX\") && ")
+                append("trap 'rm -r -- \"\$stage\"' EXIT && ")
+                append("git clone --single-branch --branch $MAINTAINED_BRANCH -- $maintainedRepo \"\$stage/repo\" && ")
+                append("git -C \"\$stage/repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && ")
+                append("git -C \"\$stage/repo\" checkout --detach $MAINTAINED_COMMIT && ")
+                append("(repo=\"\$stage/repo\"; $verifyOrFail) && ")
+                append("git -C \"\$stage/repo\" config --local $MAINTAINED_INSTALL_KEY true && ")
+                append("mv -T -n -- \"\$stage/repo\" \"\$repo\" && [ ! -e \"\$stage/repo\" ]) || ")
+                append("{ echo '[部署] 维护版下载、核验或放入目标目录失败' >&2; exit 1; }; ")
+            } else if (maintainedSource) {
+                append("echo '[部署] 首次安装维护版请使用一键部署反代' >&2; exit 1; ")
+            } else {
+                append("git clone -- $repoQuoted \"\$repo\" || exit 1; ")
+            }
+            append("fi && cd -- \"\$repo\"")
         }
 
         return when (action) {
@@ -201,8 +237,10 @@ object TermuxBridge {
             }
 
             TermuxAction.UPDATE_AND_REBUILD -> {
-                "if [ ! -d $dirExpr/.git ]; then exit 1; fi && " +
-                    "cd $dirExpr && $envExports && git pull --ff-only && bash install.sh --rebuild$proxyFlag"
+                "repo=$dirExpr; [ -d \"\$repo/.git\" ] && " +
+                    "cd -- \"\$repo\" && $envExports && repo=. && " +
+                    "if $isPinnedInstall; then $verifyOrFail; else git pull --ff-only; fi && " +
+                    "bash install.sh --rebuild$proxyFlag"
             }
         }
     }

@@ -442,8 +442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             proxyUrl = newSettings.proxyUrl.trim(),
             webPassword = newSettings.webPassword.trim(),
             installDir = newSettings.installDir.trim().ifBlank { "\$HOME/aistudio-api" },
-            repoUrl = newSettings.repoUrl.trim()
-                .ifBlank { "https://github.com/DeconstructedCube/aistudio-api.git" },
+            repoUrl = settingsRepo.resolveRepoUrl(newSettings.repoUrl),
             apiTestKey = newSettings.apiTestKey.trim().ifBlank { "aistudio-api" }
         )
         settingsRepo.save(normalized)
@@ -1457,8 +1456,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 "install" -> {
-                    withContext(Dispatchers.Main) { executeTermuxAction(TermuxAction.INSTALL_AND_START) }
-                    "请在反代页确认本次部署状态。"
+                    if (!settingsRepo.deploySucceeded && !settingsRepo.hasDeployed) {
+                        "首次部署请在「反代」页点击「一键部署反代」，并在 Termux 中查看进度。"
+                    } else {
+                        withContext(Dispatchers.Main) { executeTermuxAction(TermuxAction.INSTALL_AND_START) }
+                        "请在反代页确认本次部署状态。"
+                    }
                 }
                 "start" -> {
                     val r = TermuxBridge.runInTermux(
