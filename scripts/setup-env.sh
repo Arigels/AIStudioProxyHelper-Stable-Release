@@ -127,19 +127,68 @@ move_venv() {
         die "无法移动 $source 到 $target，请检查保留的目录"
 }
 
+prune_termux_archives() {
+    local kind="$1" latest="$2" path entry
+    for path in "$PROJECT_ROOT"/.venv-"$kind".*; do
+        [[ "$path" != "$latest" && ( -e "$path" || -L "$path" ) ]] || continue
+        if [[ ! "${path##*/}" =~ ^\.venv-${kind}\.[[:alnum:]]{8}$ ||
+            -L "$path" || ! -d "$path" ||
+            -L "$path/.setup-env-archive" || ! -f "$path/.setup-env-archive" ||
+            "$(<"$path/.setup-env-archive")" != "aistudio-setup-env:$kind:${path##*/}" ]]; then
+            continue
+        fi
+        for entry in "$path"/* "$path"/.[!.]* "$path"/..?*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            case "${entry##*/}" in
+                .setup-env-archive) continue ;;
+                venv) [[ ! -L "$entry" && -d "$entry" ]] && continue ;;
+                diagnostic.log) [[ "$kind" == failed && ! -L "$entry" && -f "$entry" ]] && continue ;;
+            esac
+            continue 2
+        done
+        if [[ ( "$kind" == previous && ! -d "$path/venv" ) ||
+            ( "$kind" == failed && ! -f "$path/diagnostic.log" ) ]]; then
+            continue
+        fi
+        # Do not follow virtualenv interpreter symlinks or descend into nested filesystems.
+        rm -rf --one-file-system -- "$path" || warn "无法清理旧环境归档：$path"
+    done
+}
+
+finish_termux_archive() {
+    local kind="$1" path="$2"
+    printf 'aistudio-setup-env:%s:%s\n' "$kind" "${path##*/}" > "$path/.setup-env-archive" ||
+        die "无法标记已完成的环境归档：$path"
+    prune_termux_archives "$kind" "$path"
+}
+
 restore_termux_venv() {
+    local diagnostic="${1:-}" keep_current="${2:-}" failed=""
     [[ ! -L "$VENV" && ( ! -e "$VENV" || -d "$VENV" ) ]] ||
         die "无法安全移开 $VENV，若有原环境备份则位于 $BACKUP"
-    if [[ -d "$VENV" ]]; then
-        local failed
+    if [[ -n "$diagnostic" || -d "$VENV" ]]; then
         failed="$(mktemp -d "$PROJECT_ROOT/.venv-failed.XXXXXXXX")" ||
-            die "无法移开失败的环境，若有原环境备份则位于 $BACKUP"
-        move_venv "$VENV" "$failed/venv"
-        warn "已保留失败的环境：$failed/venv"
+            die "无法归档失败的环境，若有原环境备份则位于 $BACKUP"
+        if [[ -d "$VENV" && "$keep_current" != keep ]]; then
+            move_venv "$VENV" "$failed/venv"
+        fi
     fi
     if [[ -d "$BACKUP" ]]; then
         move_venv "$BACKUP" "$VENV"
         log "已恢复原虚拟环境：$VENV"
+    fi
+    if [[ -n "$failed" ]]; then
+        if [[ -n "$diagnostic" ]]; then
+            move_venv "$diagnostic" "$failed/diagnostic.log"
+            FAILURE_LOG="$failed/diagnostic.log"
+            finish_termux_archive failed "$failed"
+            warn "已保留最近一次失败现场：$failed"
+        else
+            # An interrupted run cannot prove ownership of the displaced directory.
+            printf '发现未完成的重建，已移开现场并恢复原虚拟环境。\n' > "$failed/diagnostic.log" ||
+                die "无法写入恢复诊断：$failed"
+            warn "恢复时移开的目录保存在：$failed"
+        fi
     fi
 }
 
@@ -227,7 +276,8 @@ if is_termux; then
     if [[ -d "$VENV" ]] && check_venv_healthy runtime 2>&1 | tee -a "$ENV_LOG" >&2; then
         if ! sync_termux_venv 2>&1 | tee -a "$ENV_LOG" >&2; then
             if check_venv_healthy runtime 2>&1 | tee -a "$ENV_LOG" >&2; then
-                die "依赖同步失败，原环境仍可导入。见 $ENV_LOG"
+                restore_termux_venv "$ENV_LOG" keep
+                die "依赖同步失败，原环境仍可导入。见 $FAILURE_LOG"
             fi
         elif check_venv_healthy runtime 2>&1 | tee -a "$ENV_LOG" >&2; then
             log "已复用项目虚拟环境。"
@@ -246,13 +296,14 @@ if is_termux; then
                 sync_termux_venv &&
                 check_venv_healthy runtime
         } 2>&1 | tee -a "$ENV_LOG" >&2; then
-            restore_termux_venv
-            die "项目虚拟环境建立或校验失败。见 $ENV_LOG"
+            restore_termux_venv "$ENV_LOG"
+            die "项目虚拟环境建立或校验失败。见 $FAILURE_LOG"
         fi
         if [[ -d "$BACKUP" ]]; then
             archive="$(mktemp -d "$PROJECT_ROOT/.venv-previous.XXXXXXXX")" ||
                 die "无法归档原环境，备份仍在 $BACKUP"
             move_venv "$BACKUP" "$archive/venv"
+            finish_termux_archive previous "$archive"
             log "已重建项目虚拟环境，原环境保存在 $archive/venv"
         fi
         rm -f -- "$ENV_LOG"
