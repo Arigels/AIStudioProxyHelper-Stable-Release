@@ -1,10 +1,10 @@
-# AI Studio 反代助手（正式版 1.0）
+# AI Studio 反代助手（正式版 2.0）
 
 > 把手机变成一台随身 Gemini 反代服务器：在 Android 上联动 Termux，完成 Google AI Studio 反代服务的部署、启动、账号导入、额度监控和酒馆连接。
 
 本项目是 [DeconstructedCube/aistudio-api](https://github.com/DeconstructedCube/aistudio-api) 的 Android 图形化封装。它不修改上游协议，只把原本零散的教程步骤、工具下载、网页跳转等集成到App和悬浮窗中。
 
-**当前版本：1.0（versionCode 68）**  
+**当前版本：2.0（versionCode 70）**\
 **适用平台：Android 8.0 及以上，arm64 手机**
 
 ---
@@ -84,7 +84,7 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
   - 两种模式：**搭建排障** 和 **酒馆问答**。
   - AI 使用 App 提供的受限工具：`get_status` 查状态、`get_log` 读日志、`run` 执行命令、`install` 重新安装、`start`/`stop` 启停服务、`set_port` 改端口、`wait` 等待、`finish` 给结论。
   - 每一步「判断 / 执行 / 结果」都在界面上可见；明确禁止删除用户数据、`rm -rf`、格式化、修改系统设置等危险操作。
-  - 支持「从零开始，让 AI 自动搭建」和常见问题快捷提问。
+  - 酒馆问答提供常见问题快捷提问。
 - **连接客户端（酒馆）**：复制本机地址，按步骤填入酒馆。
 - **常见问题**：模型列表为空、403/429、App 能不能关、Termux 没装、服务掉线等。
 
@@ -151,6 +151,8 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
      git merge-base --is-ancestor "$commit" refs/remotes/origin/termux-server &&
      git checkout --detach "$commit" &&
      [ "$(git rev-parse HEAD)" = "$commit" ] &&
+     [ "$(git config --local --get remote.origin.url)" = "https://github.com/Arigels/AIStudioProxyHelper-Stable-Release.git" ] &&
+     git config --local aistudio.fixed-deploy true &&
      bash install.sh
    ```
 

@@ -514,18 +514,7 @@ fun AgentScreen(
                     }
                 }
 
-                if (mode == 0) {
-                    OutlinedButton(
-                        onClick = {
-                            onRun("我还没开始搭建，请帮我从零把反代服务搭起来，并确认能否正常访问。")
-                        },
-                        enabled = !uiState.agentRunning,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("从零开始，让 AI 自动搭建", fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
+                if (mode == 1) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

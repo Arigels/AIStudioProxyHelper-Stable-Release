@@ -180,7 +180,7 @@ object TermuxBridge {
         val ensureRepoBlock = buildString {
             append("pkg update -y && pkg install -y git && ")
             append("repo=$dirExpr && ")
-            append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done; ")
+            append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done && ")
             append("if [ -d \"\$repo/.git\" ]; then ")
             append("if $isPinnedInstall; then $verifyOrFail; ")
             append("else (git -C \"\$repo\" pull --ff-only || true); fi; ")
