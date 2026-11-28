@@ -27,6 +27,12 @@ import java.util.concurrent.atomic.AtomicInteger
 
 enum class TermuxDispatchResult { SentToTermux, DispatchFailed }
 
+enum class TermuxDependencyCommand(val shellCommand: String) {
+    UPDATE("pkg update -y && pkg upgrade -y"),
+    PYTHON("pkg install -y python"),
+    UV("pkg install -y uv")
+}
+
 sealed class TermuxCommandOutcome {
     data class Exited(val exitCode: Int) : TermuxCommandOutcome()
     data object ExternalAppsDisabled : TermuxCommandOutcome()
@@ -83,6 +89,8 @@ object TermuxBridge {
             val id = intent.data?.schemeSpecificPart ?: return
             val deferred = pendingCommandResults.remove(id) ?: return
             val result = intent.getBundleExtra("result")
+            @Suppress("DEPRECATION")
+            val exitCode = result?.get("exitCode") as? Int
             val outcome = when {
                 result == null -> TermuxCommandOutcome.Unconfirmed
                 result.getInt("err", Activity.RESULT_OK) != Activity.RESULT_OK -> {
@@ -94,8 +102,7 @@ object TermuxBridge {
                         TermuxCommandOutcome.TermuxError(err, errmsg)
                     }
                 }
-                result.containsKey("exitCode") ->
-                    TermuxCommandOutcome.Exited(result.getInt("exitCode"))
+                exitCode != null -> TermuxCommandOutcome.Exited(exitCode)
                 else -> TermuxCommandOutcome.Unconfirmed
             }
             deferred.complete(outcome)
@@ -119,14 +126,15 @@ object TermuxBridge {
     }
 
     private const val ENV_PROBE_BODY =
-        "echo \"PY=\$(command -v python || echo MISSING)\"; " +
-            "echo \"PYVER=\$(python -V 2>&1 || echo MISSING)\"; " +
-            "echo \"UV=\$(command -v uv || echo MISSING)\""
+        "if python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; " +
+            "then echo PY=OK; else echo PY=MISSING; fi; " +
+            "if uv --version >/dev/null 2>&1; then echo UV=OK; else echo UV=MISSING; fi"
 
     private const val TERMUX_APK_URL =
         "https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_universal.apk"
     private const val MAINTAINED_BRANCH = "termux-server"
-    private const val MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
+    private const val PREVIOUS_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
+    private const val MAINTAINED_COMMIT = "853eff28ada5aea1ecb331268c71e023d99dee86"
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -155,12 +163,24 @@ object TermuxBridge {
                 "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef"
         val verifyOrFail = "$verifyPinnedInstall || { echo '[部署] 维护版来源或提交核验失败' >&2; exit 1; }"
 
+        val advancePinnedInstall =
+            "if [ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $PREVIOUS_MAINTAINED_COMMIT ]; then " +
+                "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
+                "git -C \"\$repo\" diff --no-ext-diff --quiet -- && " +
+                "git -C \"\$repo\" diff --no-ext-diff --cached --quiet -- && " +
+                "git -C \"\$repo\" fetch --no-tags origin refs/heads/$MAINTAINED_BRANCH:$maintainedRef && " +
+                "git -C \"\$repo\" merge-base --is-ancestor $PREVIOUS_MAINTAINED_COMMIT $MAINTAINED_COMMIT && " +
+                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && " +
+                "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT || " +
+                "{ echo '[部署] 维护版接续失败，请检查仓库来源、提交及本地改动' >&2; exit 1; }; fi"
+        val preparePinnedInstall = "$advancePinnedInstall; $verifyOrFail"
+
         val ensureRepoBlock = buildString {
             append("pkg update -y && pkg install -y git && ")
             append("repo=$dirExpr && ")
             append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done && ")
             append("if [ -d \"\$repo/.git\" ]; then ")
-            append("if $isPinnedInstall; then $verifyOrFail; ")
+            append("if $isPinnedInstall; then $preparePinnedInstall; ")
             append("else (git -C \"\$repo\" pull --ff-only || true); fi; ")
             append("else ")
             if (maintainedSource && action == TermuxAction.INSTALL_AND_START) {
@@ -217,7 +237,7 @@ object TermuxBridge {
             TermuxAction.UPDATE_AND_REBUILD -> {
                 "repo=$dirExpr; [ -d \"\$repo/.git\" ] && " +
                     "cd -- \"\$repo\" && $envExports && repo=. && " +
-                    "if $isPinnedInstall; then $verifyOrFail; else git pull --ff-only; fi && " +
+                    "if $isPinnedInstall; then $preparePinnedInstall; else git pull --ff-only; fi && " +
                     "bash install.sh --rebuild$proxyFlag"
             }
         }
@@ -414,7 +434,7 @@ object TermuxBridge {
     fun runEnvProbeWithStatus(context: Context, requestId: String): TavernDispatchHandle {
         val wrapped = "($ENV_PROBE_BODY) | curl --noproxy '*' -fsS -m 4 --data-binary @- " +
             "http://127.0.0.1:8099/probe/$requestId"
-        return dispatchTrackedBackgroundCommand(
+        return dispatchTrackedCommand(
             context = context,
             arguments = arrayOf("-lc", wrapped),
             requestId = requestId,
@@ -427,7 +447,7 @@ object TermuxBridge {
         commandSnapshot: String,
         requestId: String
     ): TavernDispatchHandle {
-        return dispatchTrackedBackgroundCommand(
+        return dispatchTrackedCommand(
             context = context,
             arguments = arrayOf("-c", TAVERN_START_SCRIPT, "b04-tavern", commandSnapshot),
             requestId = requestId,
@@ -435,11 +455,21 @@ object TermuxBridge {
         )
     }
 
-    private fun dispatchTrackedBackgroundCommand(
+    fun dispatchDependencyCommand(context: Context, command: TermuxDependencyCommand): TavernDispatchHandle =
+        dispatchTrackedCommand(
+            context = context,
+            arguments = arrayOf("--noprofile", "--norc", "-c", command.shellCommand),
+            requestId = UUID.randomUUID().toString(),
+            label = command.shellCommand,
+            background = false
+        )
+
+    private fun dispatchTrackedCommand(
         context: Context,
         arguments: Array<String>,
         requestId: String,
-        label: String?
+        label: String?,
+        background: Boolean = true
     ): TavernDispatchHandle {
         val app = context.applicationContext
         ensureCommandResultReceiverRegistered(app)
@@ -461,8 +491,8 @@ object TermuxBridge {
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
             putExtra(EXTRA_ARGUMENTS, arguments)
             putExtra(EXTRA_WORKDIR, TERMUX_HOME)
-            putExtra(EXTRA_BACKGROUND, true)
-            putExtra(EXTRA_SESSION_ACTION, "2")
+            putExtra(EXTRA_BACKGROUND, background)
+            putExtra(EXTRA_SESSION_ACTION, if (background) "2" else "0")
             if (label != null) putExtra(EXTRA_COMMAND_LABEL, label)
             putExtra(EXTRA_PENDING_INTENT, callback)
         }

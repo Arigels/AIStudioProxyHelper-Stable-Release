@@ -15,6 +15,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -36,6 +41,10 @@ import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.net.LogCollector
 import com.aistudio.proxyhelper.termux.TermuxBridge
+import com.aistudio.proxyhelper.ui.DependencySetup
+import com.aistudio.proxyhelper.ui.DependencySetupPhase
+import com.aistudio.proxyhelper.ui.MainViewModel
+import com.aistudio.proxyhelper.ui.TermuxExternalCallState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +73,8 @@ data class OverlaySnapshot(
 
 object OverlayState {
     var deployRequested = false
+    internal var dependencySetup: DependencySetup? = null
+    internal var dependencyOwner: MainViewModel? = null
 
     @Volatile
     var deployStartedAt: Long = 0L
@@ -728,7 +739,8 @@ class OverlayService : Service() {
         val cookieMode = !cookieDone
         val tutorialDone = cookieDone
         val showTakeover = takeover && !reportMode && tutorialDone
-        val guideMode = (showDeploymentNotice || cookieMode || showTakeover) && !reportMode
+        val showDependencySetup = !snapshot.online && OverlayState.dependencySetup != null && !reportMode
+        val guideMode = (showDeploymentNotice || cookieMode || showTakeover || showDependencySetup) && !reportMode
         val needCookie = snapshot.online && !snapshot.accountsReady
 
         val color = when {
@@ -842,6 +854,10 @@ class OverlayService : Service() {
                     }
                 }
                 tutorialAltButton?.visibility = View.GONE
+            }
+            showDependencySetup -> {
+                renderTakeoverCard(false)
+                renderTutorial(true)
             }
             showTakeover -> {
                 renderTutorial(false)
@@ -1021,6 +1037,8 @@ class OverlayService : Service() {
         val tut = tutorialText ?: return
         val btn = tutorialButton
         val altBtn = tutorialAltButton
+        tut.movementMethod = null
+        tut.isClickable = false
         if (!show) {
             tut.visibility = View.GONE
             btn?.visibility = View.GONE
@@ -1033,8 +1051,9 @@ class OverlayService : Service() {
         tut.setOnClickListener(null)
 
         val snapshot = OverlayState.snapshot
+        val dependencySetup = OverlayState.dependencySetup
         val repo = SettingsRepository(applicationContext)
-        val deployingNow = snapshot.deploying || OverlayState.deployStartedAt > 0L || repo.deploymentId.isNotEmpty()
+        val deployingNow =
         val everDeployed = snapshot.hasDeployed ||
             repo.hasDeployed ||
             repo.deploySucceeded ||
@@ -1042,6 +1061,7 @@ class OverlayService : Service() {
 
         when {
             snapshot.online && !snapshot.accountsReady -> renderImportStage(tut, btn, altBtn)
+            !snapshot.online && dependencySetup != null -> renderDependencySetup(dependencySetup, tut, btn, altBtn)
             deployingNow || !everDeployed -> renderDeployStage(tut, btn, altBtn)
             else -> {
                 tut.text = "反代服务未运行。请启动服务后再导入。"
@@ -1080,6 +1100,8 @@ class OverlayService : Service() {
         val tut = tutorialText ?: return
         val btn = tutorialButton
         val altBtn = tutorialAltButton
+        tut.movementMethod = null
+        tut.isClickable = false
         if (!show) {
             tut.visibility = View.GONE
             btn?.visibility = View.GONE
@@ -1205,6 +1227,73 @@ class OverlayService : Service() {
             .putLong("offline_total_ms", 0L)
             .apply()
         render()
+    }
+
+    private fun renderDependencySetup(
+        setup: DependencySetup,
+        tut: TextView,
+        btn: TextView?,
+        altBtn: TextView?
+    ) {
+        val owner = OverlayState.dependencyOwner
+        val state = owner?.uiState?.value
+        val canRun = state != null && state.termuxExternalCall == TermuxExternalCallState.READY &&
+            state.environment.termuxRunCommandGranted && !state.checkingTermux
+        val content = SpannableStringBuilder(DependencySetup.INSTRUCTIONS)
+        for (command in setup.commands) {
+            content.append('\n')
+            val start = content.length
+            content.append(command.shellCommand)
+            if (canRun && command == setup.nextCommand && owner != null) {
+                content.setSpan(object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        owner.runDependencyCommand(command)
+                        render()
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        ds.color = Color.parseColor("#93C5FD")
+                        ds.isUnderlineText = true
+                    }
+                }, start, content.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else {
+                val status = setup.commandStatus(command)
+                if (status.isNotBlank()) content.append(" · ").append(status)
+            }
+        }
+        if (setup.message.isNotBlank()) content.append('\n').append(setup.message)
+        tut.setTextColor(Color.parseColor("#DBEAFE"))
+        tut.text = content
+        tut.movementMethod = LinkMovementMethod.getInstance()
+        btn?.apply {
+            visibility = View.VISIBLE
+            isEnabled = true
+            alpha = 1f
+            text = "打开 Termux"
+            setOnClickListener { TermuxBridge.openTermux(this@OverlayService) }
+        }
+        val secondaryLabel = when (setup.phase) {
+            DependencySetupPhase.UNCONFIRMED -> DependencySetup.CONFIRM_ENDED
+            DependencySetupPhase.RECHECK -> "检查环境"
+            DependencySetupPhase.READY -> if (canRun) null else "前往反代页检查授权"
+            else -> null
+        }
+        altBtn?.apply {
+            visibility = if (secondaryLabel == null) View.GONE else View.VISIBLE
+            isEnabled = true
+            alpha = 1f
+            text = secondaryLabel.orEmpty()
+            setOnClickListener {
+                if (owner == null || setup.phase == DependencySetupPhase.READY ||
+                    (setup.phase == DependencySetupPhase.RECHECK && state?.environment?.termuxRunCommandGranted != true)
+                ) {
+                    openApp(tab = MainActivity.TAB_SETUP)
+                } else {
+                    owner.continueDependencySetup()
+                    render()
+                }
+            }
+        }
     }
 
     private fun renderDeployStage(

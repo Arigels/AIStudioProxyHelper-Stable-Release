@@ -575,12 +575,14 @@ private fun AIStudioProxyApp(
                         onRuntimeAction = viewModel::performRuntimeAction,
                         onRequestTermuxPermission = requestTermuxPermission,
                         onRevokeTermuxPermission = {
+                            viewModel.prepareTermuxPermissionRevocation()
                             Toast.makeText(context, "在系统应用权限中撤销 Termux 调用权限。", Toast.LENGTH_LONG).show()
                             EnvironmentChecker.openAppDetails(context)
                         },
                         onOpenTermux = openOrDownloadTermux,
                         onEndDeploy = viewModel::confirmDeployEnded,
-                        onContinueAfterWarning = viewModel::continueAfterDependencyWarning,
+                        onDependencyCommand = viewModel::runDependencyCommand,
+                        onContinueDependencySetup = viewModel::continueDependencySetup,
                         onRefreshStatus = { viewModel.refreshServiceStatus(silent = false) },
                         onSaveSettings = viewModel::saveSettings,
                         onExecuteAction = viewModel::executeTermuxAction,

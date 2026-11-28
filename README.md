@@ -121,7 +121,7 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
    在首次权限引导中授权 Termux。需要悬浮窗时点击「去授权悬浮窗」。
 
 4. **部署反代**  
-   在「反代」页点击「一键部署反代」，在 Termux 的部署会话查看进度。
+   在「反代」页或悬浮窗点击「一键部署反代」。如果缺少 Python 或 uv，请按界面顺序点击更新和补装命令，在 Termux 查看输出。全部通过检查后，再点「一键部署反代」，在 Termux 的部署会话查看进度。
    首次部署通常需要 **5~15 分钟**，编译签名引擎时长时间没有输出属于正常现象。
 
 5. **导入账号**
@@ -135,15 +135,17 @@ App 有 **4 个页签**：**反代 / 账号 / 导入 / 解疑**。App 默认打�
 
 ## 已有 Termux 反代如何升级
 
-请从本仓库的 Releases 下载 APK。覆盖安装或卸载重装反代助手都不会更新 Termux 中已有的反代。要使用最近请求统计，请先备份，再按下面的步骤更新 Termux 反代。
+请从本仓库的 Releases 下载 APK。App 标记的上一固定版维护目录在来源、提交及已跟踪文件核验通过后，可通过「一键部署反代」或「更新并重新编译修复」接续到新版。已有的上游目录可在备份后按以下步骤另装维护版，并切换 App 的部署目录。
 
-正式 APK 在[本仓库的 Releases](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/releases)。维护版来自本仓库的 [termux-server 分支](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/tree/termux-server)，固定提交为 [ac9c16467a4ac46761a7bd12c664003c0de14657](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/commit/ac9c16467a4ac46761a7bd12c664003c0de14657)。
+维护版会检查项目虚拟环境的运行依赖。损坏的环境会在备份后尝试重建一次。重建失败时会尝试恢复原环境，Termux 输出会显示诊断日志和保留目录的位置。
+
+正式 APK 在[本仓库的 Releases](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/releases)。维护版来自本仓库的 [termux-server 分支](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/tree/termux-server)，固定提交为 [853eff28ada5aea1ecb331268c71e023d99dee86](https://github.com/Arigels/AIStudioProxyHelper-Stable-Release/commit/853eff28ada5aea1ecb331268c71e023d99dee86)。
 
 1. **备份旧实例。** 记下实际运行目录、启动命令和端口，按原有方式停止旧服务。将整个反代目录及实际生效的 `.env`、`config.yaml` 和 `data/` 备份到 Termux 私有目录。`data/` 可能包含 `accounts/`、`registry.json`、`presets.json`、`stats.json` 和 `rotator_state.json`。如设置过 `AISTUDIO_CONFIG_FILE`、`AISTUDIO_DATA_DIR`、`AISTUDIO_ACCOUNTS_DIR`、`AISTUDIO_AUTH_FILE`、`AISTUDIO_STATS_FILE` 或 `AISTUDIO_ROTATOR_STATE_FILE`，也备份它们实际指向的文件或目录。
 2. **在新目录安装维护版。** 以下命令使用 Termux HOME 下的 `aistudio-api-v2-test`。如果该目录已经存在，请先选择另一个未使用的目录并相应调整命令。
 
    ```bash
-   commit=ac9c16467a4ac46761a7bd12c664003c0de14657
+   commit=853eff28ada5aea1ecb331268c71e023d99dee86
    target="$HOME/aistudio-api-v2-test"
    [ ! -e "$target" ] && [ ! -L "$target" ] &&
      git clone --single-branch --branch termux-server https://github.com/Arigels/AIStudioProxyHelper-Stable-Release.git "$target" &&

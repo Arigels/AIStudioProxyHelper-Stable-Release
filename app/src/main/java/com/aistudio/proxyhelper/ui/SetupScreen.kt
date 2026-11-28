@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.data.ProxySettings
@@ -80,6 +81,7 @@ import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.network.NetworkVerdict
 import com.aistudio.proxyhelper.termux.TermuxBridge
+import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -91,7 +93,8 @@ fun SetupScreen(
     onRevokeTermuxPermission: () -> Unit,
     onOpenTermux: () -> Unit,
     onEndDeploy: () -> Unit,
-    onContinueAfterWarning: () -> Unit,
+    onDependencyCommand: (TermuxDependencyCommand) -> Unit,
+    onContinueDependencySetup: () -> Unit,
     onRefreshStatus: () -> Unit,
     onSaveSettings: (ProxySettings) -> Unit,
     onExecuteAction: (TermuxAction) -> Unit,
@@ -186,8 +189,8 @@ fun SetupScreen(
             onRequestTermuxPermission = onRequestTermuxPermission,
             onRevokeTermuxPermission = onRevokeTermuxPermission,
             onEndDeploy = onEndDeploy,
-            onContinueAfterWarning = onContinueAfterWarning,
-            onCopyText = onCopyText,
+            onDependencyCommand = onDependencyCommand,
+            onContinueDependencySetup = onContinueDependencySetup,
             onAiAssist = onAiAssist
         )
 
@@ -308,12 +311,13 @@ private fun PrimaryActionCard(
     onRequestTermuxPermission: () -> Unit,
     onRevokeTermuxPermission: () -> Unit,
     onEndDeploy: () -> Unit,
-    onContinueAfterWarning: () -> Unit,
-    onCopyText: (String, String) -> Unit,
+    onDependencyCommand: (TermuxDependencyCommand) -> Unit,
+    onContinueDependencySetup: () -> Unit,
     onAiAssist: () -> Unit
 ) {
     val service = uiState.service
     val deployed = uiState.deploySucceeded
+    val dependencySetup = uiState.dependencySetup
     val context = LocalContext.current
 
     ElevatedCard(
@@ -386,6 +390,32 @@ private fun PrimaryActionCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("停止反代服务")
                 }
+            } else if (dependencySetup != null && !uiState.deploying) {
+                Text(DependencySetup.INSTRUCTIONS)
+                val canRun = uiState.environment.termuxRunCommandGranted &&
+                    uiState.termuxExternalCall == TermuxExternalCallState.READY && !uiState.checkingTermux
+                dependencySetup.commands.forEach { command ->
+                    val enabled = canRun && command == dependencySetup.nextCommand
+                    val status = dependencySetup.commandStatus(command)
+                    Text(
+                        text = if (status.isBlank()) command.shellCommand else "${command.shellCommand} · $status",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = enabled) { onDependencyCommand(command) }
+                            .padding(vertical = 6.dp),
+                        color = if (enabled) Color(0xFF2563EB) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        textDecoration = TextDecoration.Underline
+                    )
+                }
+                if (dependencySetup.message.isNotBlank()) Text(dependencySetup.message)
+                OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
+                when (dependencySetup.phase) {
+                    DependencySetupPhase.UNCONFIRMED ->
+                        TextButton(onClick = onContinueDependencySetup) { Text(DependencySetup.CONFIRM_ENDED) }
+                    DependencySetupPhase.RECHECK ->
+                        TextButton(onClick = onContinueDependencySetup) { Text("检查环境") }
+                    else -> Unit
+                }
             } else if (deployed && !uiState.deploying) {
                 Text(
                     text = "维护与修复",
@@ -435,17 +465,10 @@ private fun PrimaryActionCard(
                 ) {
                     Text(if (verified) "取消授权" else "申请 Termux 调用")
                 }
-                if (verified) Text("Termux 外部调用已就绪。")
+                if (verified && dependencySetup == null) Text("Termux 外部调用已就绪。")
             }
-            if (!service.online && (!deployed || uiState.deploying)) {
+            if (!service.online && dependencySetup == null && (!deployed || uiState.deploying)) {
                 Text(uiState.deployMessage.ifBlank { "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。" })
-                if (uiState.dependencyCommand.isNotEmpty() && !uiState.deploying) {
-                    TextButton(onClick = { onCopyText("第 1 条命令", "pkg update -y && pkg upgrade -y") }) { Text("复制第 1 条") }
-                    TextButton(onClick = { onCopyText("第 2 条命令", uiState.dependencyCommand) }) { Text("复制第 2 条") }
-                    if (uiState.dependencyFailures >= 3) {
-                        TextButton(onClick = onContinueAfterWarning) { Text("仍然继续（可能安装失败）") }
-                    }
-                }
                 if (uiState.deploying) {
                     OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
                     if (uiState.awaitingConfirmation) {

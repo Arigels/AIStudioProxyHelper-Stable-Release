@@ -34,6 +34,7 @@ import com.aistudio.proxyhelper.termux.SilentKeepaliveCommands
 import com.aistudio.proxyhelper.termux.TavernDispatchHandle
 import com.aistudio.proxyhelper.termux.TermuxBridge
 import com.aistudio.proxyhelper.termux.TermuxCommandOutcome
+import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
 import com.aistudio.proxyhelper.termux.TermuxRuntimeResult
 import com.aistudio.proxyhelper.termux.TermuxDispatchResult
 import kotlinx.coroutines.Dispatchers
@@ -46,10 +47,42 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class ProxyHealthState { UNKNOWN, ONLINE, CONFIRMED_OFFLINE }
 
 enum class TermuxExternalCallState { UNKNOWN, DISABLED, READY }
+
+enum class DependencySetupPhase { READY, RUNNING, UNCONFIRMED, CHECKING, RECHECK }
+
+data class DependencySetup(
+    val missing: List<TermuxDependencyCommand>,
+    val updated: Boolean = false,
+    val phase: DependencySetupPhase = DependencySetupPhase.READY,
+    val message: String = ""
+) {
+    val commands: List<TermuxDependencyCommand>
+        get() = listOf(TermuxDependencyCommand.UPDATE) + missing
+    val nextCommand: TermuxDependencyCommand?
+        get() = when {
+            phase != DependencySetupPhase.READY -> null
+            !updated -> TermuxDependencyCommand.UPDATE
+            else -> missing.firstOrNull()
+        }
+
+    fun commandStatus(command: TermuxDependencyCommand): String = when {
+        command == TermuxDependencyCommand.UPDATE && updated -> "已完成"
+        command == nextCommand -> ""
+        else -> "等待当前步骤完成"
+    }
+
+    companion object {
+        const val INSTRUCTIONS = "请按顺序点击命令，反代助手将在 Termux 中运行。"
+        const val UNCONFIRMED = "尚未确认 Termux 执行结果，请查看原会话"
+        const val CONFIRM_ENDED = "已确认原会话结束，可以重试"
+        const val SESSION_HINT = "如果没有打开会话，请从 Termux 通知进入。"
+    }
+}
 
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
@@ -62,8 +95,7 @@ data class MainUiState(
     val awaitingConfirmation: Boolean = false,
     val deployMessage: String = "",
     val deploying: Boolean = false,
-    val dependencyCommand: String = "",
-    val dependencyFailures: Int = 0,
+    val dependencySetup: DependencySetup? = null,
     val deployError: String? = null,
     val agentBaseUrl: String = "",
     val agentApiKey: String = "",
@@ -155,6 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val settingsRepo = SettingsRepository(application)
+    private val dependencyPrefs = application.getSharedPreferences("termux_dependency_setup", Context.MODE_PRIVATE)
     private val apiClient = ProxyApiClient()
     private var acknowledgedNetworkKey: String? = null
     var foreground = false
@@ -172,6 +205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var appliedServiceSnapshotSequence = 0L
     private var quotaDetectionSequence = 0L
     private var actionMonitorJob: Job? = null
+    private var dependencyJob: Job? = null
     private var tavernResultJob: Job? = null
     private var proxyLaunchJob: Job? = null
     private var activeTavernHandle: TavernDispatchHandle? = null
@@ -185,6 +219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastOnlineAt = settingsRepo.lastOnlineAt,
             environment = EnvironmentChecker.inspect(application),
             hasDeployed = settingsRepo.hasDeployed,
+            dependencySetup = OverlayState.dependencySetup ?: restorePendingDependency(),
             deploying = settingsRepo.deploymentId.isNotEmpty(),
             awaitingConfirmation = settingsRepo.deploymentId.isNotEmpty(),
             deployMessage = if (settingsRepo.deploymentId.isEmpty()) "" else DEPLOY_UNCONFIRMED,
@@ -211,6 +246,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        OverlayState.dependencyOwner = this
+        OverlayState.dependencySetup = _uiState.value.dependencySetup
         if (!settingsRepo.hasImportedAccount &&
             application.getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
                 .getBoolean("cookie_done", false)
@@ -289,6 +326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val previous = _uiState.value.environment
         if (!available && previous.termuxInstalled && previous.termuxRunCommandGranted) {
             termuxPermissionGeneration++
+            interruptDependencyWait()
         }
         _uiState.update {
             it.copy(
@@ -305,7 +343,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkTermuxExternalCall() {
         val env = refreshEnvironment()
         if (!env.termuxInstalled || !env.termuxRunCommandGranted ||
-            _uiState.value.checkingTermux || settingsRepo.deploymentId.isNotEmpty()
+            _uiState.value.checkingTermux || dependencyJob?.isActive == true || settingsRepo.deploymentId.isNotEmpty()
         ) return
 
         val ctx = getApplication<Application>()
@@ -724,8 +762,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun executeTermuxActionInternal(
         action: TermuxAction,
-        skipVpnCheck: Boolean,
-        allowMissingDependencies: Boolean = false
+        skipVpnCheck: Boolean
     ) {
         val ctx = getApplication<Application>()
         val settings = _uiState.value.settings
@@ -733,9 +770,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val deploy = action == TermuxAction.INSTALL_AND_START
         if (action == TermuxAction.STOP_SERVICE && stoppingPort == settings.port) return
-        if (deploy && (_uiState.value.checkingTermux || settingsRepo.deploymentId.isNotEmpty())) return
+        val state = _uiState.value
+        if (deploy && (state.checkingTermux || state.dependencySetup != null || settingsRepo.deploymentId.isNotEmpty())) return
         if (action == TermuxAction.ENABLE_EXTERNAL_APPS) {
-            val state = _uiState.value
             if (state.showTermuxConfiguration && state.termuxExternalCall == TermuxExternalCallState.DISABLED &&
                 !state.checkingTermux && settingsRepo.deploymentId.isEmpty()
             ) {
@@ -749,7 +786,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage(if (action == TermuxAction.STOP_SERVICE) STOP_FAILED else "请先安装并授权 Termux。")
             return
         }
-        if (deploy) _uiState.update { it.copy(dependencyCommand = "", deployMessage = "") }
+        if (deploy) _uiState.update { it.copy(deployMessage = "") }
         val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
         val vpn = network?.getNetworkCapabilities(network.activeNetwork)
             ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
@@ -764,23 +801,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val permissionGeneration = termuxPermissionGeneration
                 val probe = probeTermuxExternalCall(ctx, id)
                 recordTermuxProbe(probe)
-                val report = probe.report
-                if (!probe.externalReady || report == null) {
+                val missing = probe.missingDependencies
+                if (!probe.externalReady || missing == null || permissionGeneration != termuxPermissionGeneration) {
                     _uiState.update { it.copy(checkingTermux = false, deployMessage = "") }
                     if (!probe.externalDisabled) showMessage(TERMUX_PROBE_UNCONFIRMED)
                     return@launch
                 }
-                val py = Regex("""(?m)^PYVER=Python 3\.(\d+)""").find(report)
-                val missing = when {
-                    !report.contains(Regex("""(?m)^PY=/""")) || (py?.groupValues?.get(1)?.toIntOrNull() ?: 0) < 11 -> "Python 3.11 或更高版本"
-                    !report.contains(Regex("""(?m)^UV=/""")) -> "uv"
-                    else -> null
-                }
-                if (missing != null && !allowMissingDependencies) {
-                    val repair = if (missing == "uv") "pkg install -y uv" else "pkg install -y python"
-                    _uiState.update {
-                        it.copy(checkingTermux = false, dependencyCommand = repair, dependencyFailures = it.dependencyFailures + 1, deployMessage = "Termux 外部调用已就绪。\n缺少 $missing。请在 Termux 依次执行以下命令，再点击「一键部署反代」。\npkg update -y && pkg upgrade -y\n$repair")
-                    }
+                if (missing.isNotEmpty()) {
+                    setDependencySetup(DependencySetup(missing))
+                    _uiState.update { it.copy(checkingTermux = false, deployMessage = "") }
                     return@launch
                 }
                 if (apiClient.probeHealth(settings)) {
@@ -858,11 +887,156 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun continueAfterDependencyWarning() {
-        val state = _uiState.value
-        if (state.dependencyFailures >= 3 && state.dependencyCommand.isNotEmpty()) {
-            executeTermuxActionInternal(TermuxAction.INSTALL_AND_START, skipVpnCheck = true, allowMissingDependencies = true)
+    private fun restorePendingDependency(): DependencySetup? {
+        val pending = dependencyPrefs.getStringSet("missing", emptySet()).orEmpty()
+        val missing = listOf(TermuxDependencyCommand.PYTHON, TermuxDependencyCommand.UV)
+            .filter { it.name in pending }
+        if (missing.isEmpty()) return null
+        return DependencySetup(
+            missing = missing,
+            updated = dependencyPrefs.getBoolean("updated", false),
+            phase = DependencySetupPhase.UNCONFIRMED,
+            message = DependencySetup.UNCONFIRMED
+        )
+    }
+
+    private fun setDependencySetup(setup: DependencySetup?) {
+        if (setup?.phase != DependencySetupPhase.RUNNING && setup?.phase != DependencySetupPhase.UNCONFIRMED) {
+            dependencyPrefs.edit().clear().apply()
         }
+        if (OverlayState.dependencyOwner === this) OverlayState.dependencySetup = setup
+        _uiState.update { it.copy(dependencySetup = setup) }
+    }
+
+    fun runDependencyCommand(command: TermuxDependencyCommand) {
+        val env = refreshEnvironment()
+        val state = _uiState.value
+        val setup = state.dependencySetup ?: return
+        if (setup.nextCommand != command || state.checkingTermux ||
+            dependencyJob?.isActive == true || settingsRepo.deploymentId.isNotEmpty()
+        ) return
+        if (!env.termuxRunCommandGranted || state.termuxExternalCall != TermuxExternalCallState.READY) {
+            if (env.termuxRunCommandGranted) checkTermuxExternalCall()
+            else showMessage("请先安装并授权 Termux。")
+            return
+        }
+
+        val ctx = getApplication<Application>()
+        val generation = termuxPermissionGeneration
+        // 系统撤权可能终止 App 进程，先保存原会话的待确认状态。
+        val saved = dependencyPrefs.edit()
+            .putStringSet("missing", setup.missing.map { it.name }.toSet())
+            .putBoolean("updated", setup.updated)
+            .commit()
+        if (!saved) {
+            showMessage("无法保存本次 Termux 执行状态，请重试。")
+            return
+        }
+        setDependencySetup(setup.copy(
+            phase = DependencySetupPhase.RUNNING,
+            message = "正在运行…\n${DependencySetup.SESSION_HINT}"
+        ))
+        dependencyJob = viewModelScope.launch {
+            val handle = TermuxBridge.dispatchDependencyCommand(ctx, command)
+            if (!handle.dispatched) {
+                val currentEnv = refreshEnvironment()
+                val message = if (currentEnv.termuxRunCommandGranted) "Termux 命令发送失败，请重试。"
+                    else "请先安装并授权 Termux。"
+                setDependencySetup(setup.copy(message = message))
+                return@launch
+            }
+            val result = try {
+                withTimeoutOrNull(30 * 60_000L) { handle.result?.await() }
+            } finally {
+                handle.cancelWait()
+            }
+            refreshEnvironment()
+            if (generation != termuxPermissionGeneration) return@launch
+
+            when (result) {
+                is TermuxCommandOutcome.Exited -> {
+                    if (result.exitCode != 0) {
+                        setDependencySetup(setup.copy(message = "命令执行失败（退出码 ${result.exitCode}），请在原会话查看输出后重试。"))
+                    } else if (command == TermuxDependencyCommand.UPDATE) {
+                        setDependencySetup(setup.copy(updated = true, message = "软件包更新完成。"))
+                    } else {
+                        recheckDependencies(ctx, setup, generation)
+                    }
+                }
+                TermuxCommandOutcome.ExternalAppsDisabled -> {
+                    setDependencySetup(setup.copy(message = "请在 Termux 中启用外部调用。"))
+                    _uiState.update {
+                        it.copy(termuxExternalCall = TermuxExternalCallState.DISABLED, showTermuxConfiguration = true)
+                    }
+                }
+                is TermuxCommandOutcome.TermuxError ->
+                    setDependencySetup(setup.copy(message = "Termux 执行失败。${result.message}"))
+                TermuxCommandOutcome.Unconfirmed, null -> setDependencySetup(setup.copy(
+                    phase = DependencySetupPhase.UNCONFIRMED, message = DependencySetup.UNCONFIRMED
+                ))
+            }
+        }
+    }
+
+    fun continueDependencySetup() {
+        val env = refreshEnvironment()
+        val state = _uiState.value
+        val setup = state.dependencySetup ?: return
+        if (dependencyJob?.isActive == true || state.checkingTermux) return
+        when (setup.phase) {
+            DependencySetupPhase.UNCONFIRMED ->
+                setDependencySetup(setup.copy(phase = DependencySetupPhase.READY, message = ""))
+            DependencySetupPhase.RECHECK -> {
+                if (!env.termuxRunCommandGranted) {
+                    showMessage("请先安装并授权 Termux。")
+                    return
+                }
+                val generation = termuxPermissionGeneration
+                dependencyJob = viewModelScope.launch {
+                    recheckDependencies(getApplication<Application>(), setup, generation)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private suspend fun recheckDependencies(ctx: Context, setup: DependencySetup, generation: Long) {
+        setDependencySetup(setup.copy(phase = DependencySetupPhase.CHECKING, message = "正在检查环境…"))
+        val probe = probeTermuxExternalCall(ctx, java.util.UUID.randomUUID().toString())
+        if (generation != termuxPermissionGeneration) return
+        recordTermuxProbe(probe)
+        val missing = probe.missingDependencies
+        if (!probe.externalReady || missing == null) {
+            setDependencySetup(setup.copy(
+                phase = DependencySetupPhase.RECHECK,
+                message = if (probe.externalDisabled) "请在 Termux 中启用外部调用。" else TERMUX_PROBE_UNCONFIRMED
+            ))
+        } else if (missing.isEmpty()) {
+            setDependencySetup(null)
+        } else {
+            val message = if (setup.missing.first() in missing) "当前依赖仍未通过检查，请查看 Termux 输出。"
+                else "请继续补装缺少的依赖。"
+            setDependencySetup(setup.copy(missing = missing, phase = DependencySetupPhase.READY, message = message))
+        }
+    }
+
+    fun prepareTermuxPermissionRevocation() {
+        termuxPermissionGeneration++
+        interruptDependencyWait()
+    }
+
+    private fun interruptDependencyWait() {
+        val setup = _uiState.value.dependencySetup ?: return
+        when (setup.phase) {
+            DependencySetupPhase.RUNNING -> setDependencySetup(setup.copy(
+                phase = DependencySetupPhase.UNCONFIRMED, message = DependencySetup.UNCONFIRMED
+            ))
+            DependencySetupPhase.CHECKING -> setDependencySetup(setup.copy(
+                phase = DependencySetupPhase.RECHECK, message = "请重新检查 Termux 环境。"
+            ))
+            else -> return
+        }
+        dependencyJob?.cancel()
     }
 
     fun confirmDeployEnded() {
@@ -976,7 +1150,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun copyActionCommand(action: TermuxAction) {
         val deploy = action == TermuxAction.INSTALL_AND_START
-        if (_uiState.value.checkingTermux || (deploy && settingsRepo.deploymentId.isNotEmpty())) {
+        if (_uiState.value.checkingTermux ||
+            (deploy && (_uiState.value.dependencySetup != null || settingsRepo.deploymentId.isNotEmpty()))
+        ) {
             showMessage("请先确认原部署请求已结束或取消。")
             return
         }
@@ -1760,7 +1936,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val env: EnvironmentStatus,
         val externalReady: Boolean,
         val externalDisabled: Boolean = false,
-        val report: String? = null
+        val missingDependencies: List<TermuxDependencyCommand>? = null
     )
 
     private suspend fun probeTermuxExternalCall(ctx: Context, probeId: String): TermuxProbeOutcome {
@@ -1811,12 +1987,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (permissionGeneration != termuxPermissionGeneration) {
             return TermuxProbeOutcome(env = currentEnvironment, externalReady = false)
         }
-        val ready = !disabled && (report != null)
+        val lines = report?.lineSequence()?.map(String::trim)?.toSet().orEmpty()
+        val missing = if (("PY=OK" in lines || "PY=MISSING" in lines) &&
+            ("UV=OK" in lines || "UV=MISSING" in lines)
+        ) {
+            buildList {
+                if ("PY=MISSING" in lines) add(TermuxDependencyCommand.PYTHON)
+                if ("UV=MISSING" in lines) add(TermuxDependencyCommand.UV)
+            }
+        } else null
         return TermuxProbeOutcome(
             env = currentEnvironment,
-            externalReady = ready,
+            externalReady = !disabled && missing != null,
             externalDisabled = disabled,
-            report = report
+            missingDependencies = missing
         )
     }
 
@@ -1847,6 +2031,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     override fun onCleared() {
+        interruptDependencyWait()
+        if (OverlayState.dependencyOwner === this) OverlayState.dependencyOwner = null
         tavernResultJob?.cancel()
         proxyLaunchJob?.cancel()
         activeTavernHandle?.cancelWait?.invoke()
