@@ -38,6 +38,15 @@ class ProxyApiClient {
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    /** 导入 Cookie 专用客户端：严格禁止重定向，防止凭据被转发到非本机环回地址。 */
+    private val loopbackImportClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun probeHealth(settings: ProxySettings): Boolean = withContext(Dispatchers.IO) {
@@ -361,6 +370,11 @@ class ProxyApiClient {
             return@withContext ImportResult(false, "请先粘贴或提取 Cookie 内容")
         }
 
+        val targetUrl = "${settings.localBaseUrl}/api/accounts/probe-import"
+        if (!isLoopbackUrl(targetUrl)) {
+            return@withContext ImportResult(false, "导入失败。请检查反代服务后重试。")
+        }
+
         val payload = JSONObject().apply {
             put("cookies", cleaned)
             if (!namePrefix.isNullOrBlank()) {
@@ -369,21 +383,24 @@ class ProxyApiClient {
         }
 
         val req = Request.Builder()
-            .url("${settings.localBaseUrl}/api/accounts/probe-import")
+            .url(targetUrl)
             .applyWebAuth(settings)
             .header("Accept", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
         return@withContext try {
-            actionClient.newCall(req).execute().use { resp ->
+            loopbackImportClient.newCall(req).execute().use { resp ->
+                if (resp.isRedirect) {
+                    return@withContext ImportResult(false, "导入失败。请检查反代服务后重试。")
+                }
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
                     // 服务端 200 但返回非 JSON 时，不能当成「连不上服务」
                     val obj = runCatching { JSONObject(body) }.getOrNull()
                         ?: return@withContext ImportResult(
                             false,
-                            "反代返回的不是 JSON（HTTP ${resp.code}）：${body.take(120).ifBlank { "空响应" }}"
+                            "反代返回的不是 JSON（HTTP ${resp.code}）"
                         )
                     val count = obj.optInt("imported_count", 0)
                     ImportResult(
@@ -392,12 +409,12 @@ class ProxyApiClient {
                         importedCount = count
                     )
                 } else {
-                    val detail = extractErrorMessage(body, resp.code)
+                    val detail = sanitizeImportErrorDetail(extractErrorMessage(body, resp.code))
                     ImportResult(false, "自动探活导入失败：$detail")
                 }
             }
         } catch (e: Exception) {
-            ImportResult(false, "无法连接本机服务（127.0.0.1:${settings.port}），请先到「搭建」页启动服务后再试。")
+            ImportResult(false, "反代服务未运行。请启动服务后再导入。")
         }
     }
 
@@ -408,7 +425,12 @@ class ProxyApiClient {
     ): ImportResult = withContext(Dispatchers.IO) {
         val cleaned = rawCookies.trim()
         if (cleaned.isEmpty()) {
-            return@withContext ImportResult(false, "请先粘贴或提取 Cookie 内容")
+            return@withContext ImportResult(false, "尚未取得可导入的账号会话。请确认已登录 AI Studio。")
+        }
+
+        val targetUrl = "${settings.localBaseUrl}/api/accounts/import-cookies"
+        if (!isLoopbackUrl(targetUrl)) {
+            return@withContext ImportResult(false, "导入失败。请检查反代服务后重试。")
         }
 
         val payload = JSONObject().apply {
@@ -419,31 +441,35 @@ class ProxyApiClient {
         }
 
         val req = Request.Builder()
-            .url("${settings.localBaseUrl}/api/accounts/import-cookies")
+            .url(targetUrl)
             .applyWebAuth(settings)
             .header("Accept", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
         return@withContext try {
-            actionClient.newCall(req).execute().use { resp ->
+            loopbackImportClient.newCall(req).execute().use { resp ->
+                if (resp.isRedirect) {
+                    return@withContext ImportResult(false, "导入失败。请检查反代服务后重试。")
+                }
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
-                    val obj = JSONObject(body)
-                    val accName = obj.optString("name", "账号")
-                    val cookieCount = obj.optInt("cookie_count", 0)
+                    val obj = runCatching { JSONObject(body) }.getOrNull()
+                    if (obj == null) {
+                        return@withContext ImportResult(false, "导入失败。请检查反代服务后重试。")
+                    }
                     ImportResult(
                         success = true,
-                        message = "直接导入成功：$accName（解析到 $cookieCount 条 Cookie）",
+                        message = "账号已导入本机反代。",
                         importedCount = 1
                     )
                 } else {
-                    val detail = extractErrorMessage(body, resp.code)
-                    ImportResult(false, "直接导入失败：$detail")
+                    val detail = sanitizeImportErrorDetail(extractErrorMessage(body, resp.code))
+                    ImportResult(false, "导入失败。请检查反代服务后重试。（$detail）")
                 }
             }
         } catch (e: Exception) {
-            ImportResult(false, "无法连接本机服务（127.0.0.1:${settings.port}），请先到「搭建」页启动服务后再试。")
+            ImportResult(false, "反代服务未运行。请启动服务后再导入。")
         }
     }
 
@@ -684,6 +710,24 @@ class ProxyApiClient {
             header("Authorization", "Bearer $pwd")
         }
         return this
+    }
+
+    private fun isLoopbackUrl(rawUrl: String): Boolean = runCatching {
+        val uri = java.net.URI(rawUrl)
+        val host = uri.host?.lowercase().orEmpty()
+        uri.scheme == "http" &&
+            (host == "127.0.0.1" || host == "localhost" || host == "::1") &&
+            uri.port in 1024..65535 &&
+            uri.rawUserInfo == null
+    }.getOrDefault(false)
+
+    private fun sanitizeImportErrorDetail(detail: String): String {
+        val redacted = detail
+            .replace(Regex("(?i)(SAPISID|HSID|SSID|APISID|SID|__Secure-[A-Za-z0-9_-]+)=[^;\\s,\"\\}]+"), "$1=[REDACTED]")
+            .replace(Regex("(?i)\"value\"\\s*:\\s*\"[^\"]*\""), "\"value\":\"[REDACTED]\"")
+            .replace(Regex("[\\r\\n]+"), " ")
+            .trim()
+        return redacted.take(160).ifBlank { "HTTP 错误" }
     }
 
     private fun extractErrorMessage(body: String, httpCode: Int): String {

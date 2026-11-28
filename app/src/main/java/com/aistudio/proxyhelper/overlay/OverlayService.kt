@@ -4,11 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.content.BroadcastReceiver
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -18,10 +15,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.ImageSpan
-import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -29,13 +22,11 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aistudio.proxyhelper.MainActivity
-import com.aistudio.proxyhelper.R
 import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentMode
@@ -204,8 +195,6 @@ class OverlayService : Service() {
     private var miniAddress: TextView? = null
     private var proxyAddressRow: LinearLayout? = null
     private var proxyAddressText: TextView? = null
-    private var addressTipBox: LinearLayout? = null
-    private var addressTipValue: TextView? = null
     private var reportMode = false
     private var savedX = 0
     private var savedY = 0
@@ -221,17 +210,6 @@ class OverlayService : Service() {
     private var tutorialText: TextView? = null
     private var tutorialButton: TextView? = null
     private var tutorialAltButton: TextView? = null
-    private var tutorialContinueRow: LinearLayout? = null
-    private var tutorialSwitchRow: LinearLayout? = null
-    private var tutorialBadge: TextView? = null
-    private var tutorialNavRow: LinearLayout? = null
-    private var tutorialPrev: TextView? = null
-    private var tutorialNext: TextView? = null
-    /** 回看定位：-1 表示跟随最新一步，其余为正在回看的 0–4 阶段 */
-    private var cookieViewStage = -1
-
-    private var tutorialEdgeSwitch: TextView? = null
-    private var tutorialFirefoxSwitch: TextView? = null
     private var detailsBox: LinearLayout? = null
     private var aiText: TextView? = null
     private var elapsedText: TextView? = null
@@ -246,41 +224,6 @@ class OverlayService : Service() {
 
     /** 上次应用的收起态；避免每次 render 都 updateViewLayout */
     private var chromeApplied: Boolean? = null
-
-    /** 部署完成待导入 Cookie 时，引导文字闪烁高亮用 */
-    private var highlightPulse = false
-
-    /** 剪贴板里已确认是 Cookie-Editor 导出的 JSON 时的字符数（读不到剪贴板时为 0） */
-    private var cookieClipLength = 0
-
-    /** 上一阶段用的浏览器名（Edge / 火狐），用于只显示对应那套点击路径 */
-    private var tutorialBrowser: String? = null
-
-    /** S1 主按钮打开失败时的红色提示行 */
-    private var tutorialFailHint: String? = null
-
-
-    /** S3 点「复制 AI Studio 链接」前的覆盖确认：避免把剪贴板里的 Cookie JSON 冲成网址 */
-    private var linkCopyConfirmShown = false
-
-    /** S3 打开浏览器失败时的红字提示（成功时清空） */
-    private var studioOpenError: String? = null
-
-    /** S3 成功打开浏览器的时刻；60 秒内在卡里回显「已打开，去登录导出」 */
-    private var studioOpenedAt = 0L
-
-    /** S4→S5 的证据闸门：用户本次明确点过「已导出，去粘贴」才允许停在粘贴步 */
-    private var pasteStepConfirmed: Boolean
-        get() = guidePrefs.getBoolean("paste_step_confirmed", false)
-        set(value) = guidePrefs.edit().putBoolean("paste_step_confirmed", value).apply()
-
-
-    /** 打开 Termux 失败时保留红色提示，避免下一次重渲染把它冲掉 */
-    private var tavernFailHint = false
-
-    /** 浏览器包名缓存：检测成功才覆盖，检测失败不动旧值（只降级不归零） */
-    private var edgePkgCache: String = ""
-    private var firefoxPkgCache: String = ""
 
     /** online 变 false 的时刻；恢复 true 立即清零。心跳 6 秒，阈值取 15 秒≈丢两次以上 */
     private var offlineSince: Long = 0L
@@ -298,96 +241,8 @@ class OverlayService : Service() {
         getSharedPreferences("aistudio_tutorial", MODE_PRIVATE)
     }
 
-    /** 酒馆向导已完成：持久化，写死不再出现 */
-    private var tavernDone: Boolean
-        get() = guidePrefs.getBoolean("tavern_done", false)
-        set(value) = guidePrefs.edit().putBoolean("tavern_done", value).apply()
-
-    /** 复制地址卡片已点「完成」：持久化，教程永久不再出现 */
-    private var tavernAddressTipDone: Boolean
-        get() = guidePrefs.getBoolean("tavern_address_tip_done", false)
-        set(value) = guidePrefs.edit().putBoolean("tavern_address_tip_done", value).apply()
-
-    /** 登录已确认：合并卡不再有「登录好了」，现在只由剪贴板命中 Cookie JSON 反推 */
-    private var loginStepDone: Boolean
-        get() = guidePrefs.getBoolean("login_step_done", false)
-        set(value) = guidePrefs.edit().putBoolean("login_step_done", value).apply()
-
-    /**
-     * 教程到达的最远步骤：0 部署、1 浏览器、2 扩展、3 AI Studio + Cookie、4 粘贴；
-     * 常规写入只增不减（防止来回跳）；需要回退时走 forceGuideStage()。
-     */
-    private var guideStageMax: Int
-        get() = guidePrefs.getInt("guide_stage_max", 0)
-        set(value) {
-            val old = guidePrefs.getInt("guide_stage_max", 0)
-            if (value > old) guidePrefs.edit().putInt("guide_stage_max", value).apply()
-        }
-
-    /** 直接覆盖步骤（迁移 / 回退 / 证据闸门用）。常规 setter 只增不减，不能用来回退。 */
-    private fun forceGuideStage(stage: Int) {
-        val target = stage.coerceIn(0, 4)
-        if (guidePrefs.getInt("guide_stage_max", 0) == target) return
-        guidePrefs.edit().putInt("guide_stage_max", target).apply()
-    }
-
-    /** 扩展已确认安装（安卓读不到浏览器扩展列表，只能手动确认或剪贴板反推） */
-    private var guideExtInstalled: Boolean
-        get() = guidePrefs.getBoolean("guide_ext_installed", false)
-        set(value) = guidePrefs.edit().putBoolean("guide_ext_installed", value).apply()
-
-    /**
-     * 引导状态迁移到 guide_schema = 2。
-     *
-     * 2.6.16 的一次性迁移把旧 cookie_max_stage 原样搬成新步骤（4 -> 4），
-     * 老用户升级后直接落在「粘贴」步，跳过了部署 / 浏览器 / 扩展，而且从没真正导出过 Cookie。
-     * 这里按「证据」重算：
-     *   cookie_done = true  -> 5
-     *   旧 0                -> 0
-     *   旧 1                -> 2（浏览器装过了）
-     *   旧 2 / 3            -> 3（扩展装过了）
-     *   旧 4 / 5            -> 3（回 Cookie 步，等真实剪贴板命中或手动确认才进 4）
-     * 另外：从没部署成功过的用户不进 Cookie 步，先回第 1 步部署。
-     * 注意 2.6.16 已写入 guide_migrated=true，所以这里判的是 guide_schema，不是 guide_migrated。
-     */
-    private fun migrateGuidePrefs() {
-        if (guidePrefs.getInt("guide_schema", 1) >= GUIDE_SCHEMA) return
-        val hasOld = guidePrefs.contains("cookie_max_stage")
-        val old = guidePrefs.getInt("cookie_max_stage", 0)
-        val current = guidePrefs.getInt("guide_stage_max", 0)
-        val done = guidePrefs.getBoolean("cookie_done", false)
-        // 2.6.16 已经把 4 写进 guide_stage_max，取两者较大值当作「旧进度」再降级
-        val legacy = maxOf(
-            if (hasOld) old else 0,
-            if (guidePrefs.getBoolean("guide_migrated", false)) current else 0
-        )
-        val everDeployed = SettingsRepository(applicationContext).hasDeployed ||
-            guidePrefs.getBoolean("proxy_ever_online", false)
-
-        var stage = when {
-            done -> 5
-            legacy <= 0 -> 0
-            legacy == 1 -> 2
-            else -> 4
-        }
-        if (!done && stage >= 2 && !everDeployed) stage = 0
-        val extInstalled = !done && hasOld && old >= 2
-
-        guidePrefs.edit()
-            .putInt("guide_stage_max", stage)
-            .putBoolean("guide_ext_installed", extInstalled)
-            .putBoolean("paste_step_confirmed", false)
-            .putInt("guide_schema", GUIDE_SCHEMA)
-            .apply()
-        LogCollector.append(
-            "[引导] 迁移 guide_schema=$GUIDE_SCHEMA：old=$old current=$current done=$done " +
-                "everDeployed=$everDeployed -> stage=$stage"
-        )
-    }
-
-    /** Cookie 向导整体结束（导入成功即 true），置 true 后 A 阶段永久不再出现 */
+    /** 账号导入已确认完成：置 true 后悬浮窗引导永久结束 */
     private var cookieDone: Boolean
-        // 默认 false：全新安装要先看教程；老用户由 render() 里的一次性迁移按真实状态纠正
         get() = guidePrefs.getBoolean("cookie_done", false)
         set(value) = guidePrefs.edit().putBoolean("cookie_done", value).apply()
 
@@ -396,41 +251,9 @@ class OverlayService : Service() {
         get() = guidePrefs.getBoolean("proxy_ever_online", false)
         set(value) = guidePrefs.edit().putBoolean("proxy_ever_online", value).apply()
 
-    private val clipWatcher = ClipboardManager.OnPrimaryClipChangedListener {
-        refreshClipboardState()
-        handler.post { render() }
-    }
-
-    /**
-     * 读一次剪贴板并更新 cookieClipLength。
-     * 安卓 10+ 后台读剪贴板可能直接返回空，所以这里只是「尽力而为」：
-     * 读不到就算了，主路径是第 4 步的「去粘贴」和第 5 步的「打开App并粘贴Cookie」。
-     */
-    private fun refreshClipboardState() {
-        val text = runCatching { TermuxBridge.readFromClipboard(this) }.getOrNull().orEmpty()
-        val looksCookie = looksLikeCookieJson(text)
-        cookieClipLength = if (looksCookie) text.length else 0
-        val deployedEver = SettingsRepository(applicationContext).hasDeployed ||
-            SettingsRepository(applicationContext).deploySucceeded ||
-            proxyEverOnline
-        if (looksCookie && !cookieDone && deployedEver) {
-            // 能导出 JSON 说明扩展已经装好、也登录过了；直接推进到粘贴步，不等用户手点
-            guideExtInstalled = true
-            loginStepDone = true
-            guideStageMax = 4
-            LogCollector.append("[引导] 剪贴板命中 Cookie JSON（${text.length} 字符）")
-        }
-    }
-
-    private var tickCount = 0
-
     private val ticker = object : Runnable {
         override fun run() {
             if (!running) return
-            tickCount++
-            highlightPulse = !highlightPulse
-            // 每 4 拍（约 6 秒）重探一次浏览器，装完回来不用点「重新检测」
-            if (tickCount % 4 == 0) refreshBrowserCache()
             render()
             handler.postDelayed(this, 1500L)
         }
@@ -451,16 +274,6 @@ class OverlayService : Service() {
         }
     }
 
-    /** 解锁时重探一次浏览器：装完 Edge/火狐回到桌面即能进 S1 */
-    private val unlockReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                refreshBrowserCache()
-                render()
-            }
-        }
-    }
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -473,27 +286,9 @@ class OverlayService : Service() {
         }
         isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
-        val legacy = getSharedPreferences("overlay_guide", MODE_PRIVATE)
-        // 老版本把酒馆/提示状态存在 overlay_guide，首次运行搬到 aistudio_tutorial
-        if (!guidePrefs.contains("tavern_done") && legacy.getBoolean("tavern_guide_done", false)) {
-            tavernDone = true
-        }
-        migrateGuidePrefs()
-        loadBrowserCache()
-        refreshBrowserCache()
         buildViews()
         minimized = guidePrefs.getBoolean("overlay_minimized", false)
         applyOverlaySize()
-        runCatching {
-            (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)
-                ?.addPrimaryClipChangedListener(clipWatcher)
-        }
-        // 服务重建后不会再收到「原来那次」剪贴板变化回调：先主动读一次，
-        // 避免 Cookie 已经在剪贴板里、界面却还停在导出步
-        runCatching { refreshClipboardState() }
-        runCatching {
-            registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_PRESENT))
-        }
         handler.post(ticker)
         handler.post(logScanRunnable)
     }
@@ -503,11 +298,6 @@ class OverlayService : Service() {
     override fun onDestroy() {
         running = false
         isRunning = false
-        runCatching {
-            (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)
-                ?.removePrimaryClipChangedListener(clipWatcher)
-        }
-        runCatching { unregisterReceiver(unlockReceiver) }
         handler.removeCallbacksAndMessages(null)
         diagnosisScope.cancel()
         dismissCopyTip()
@@ -626,7 +416,7 @@ class OverlayService : Service() {
             setPadding(0, dp(2), dp(8), dp(2))
             background = null
             visibility = View.GONE
-            setOnClickListener { openApp(tab = 2) }
+            setOnClickListener { openApp(tab = MainActivity.TAB_USAGE) }
         }
 
         val guide = TextView(this).apply {
@@ -635,45 +425,15 @@ class OverlayService : Service() {
             setPadding(0, dp(4), 0, 0)
             setOnClickListener { openApp() }
         }
-        // 悬浮窗内嵌的 Cookie 教程：只在「已启动但还没导入账号」时出现，每次只显示当前一步
+        // 悬浮窗简化引导卡：部署中 / 上线待导入 / 断线恢复时显示
         val tutorial = TextView(this).apply {
-            text = "教程加载中"
             setTextColor(Color.parseColor("#DBEAFE"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setLineSpacing(dp(2).toFloat(), 1.1f)
             setPadding(dp(8), dp(5), dp(8), dp(5))
             visibility = View.GONE
         }
-        // 回看态顶部灰色小标：说明当前卡片是已走过的一步
-        val badge = TextView(this).apply {
-            setTextColor(Color.parseColor("#9AA0A6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(8), dp(2), dp(8), 0)
-            visibility = View.GONE
-        }
-        val navRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), 0, dp(8), 0)
-            visibility = View.GONE
-        }
-        val navPrev = TextView(this).apply {
-            text = "← 上一步"
-            setTextColor(Color.parseColor("#8A8A8A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            visibility = View.GONE
-        }
-        val navNext = TextView(this).apply {
-            text = "下一步 →"
-            setTextColor(Color.parseColor("#8A8A8A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            visibility = View.GONE
-        }
-        navRow.addView(navPrev)
-        navRow.addView(Space(this), LinearLayout.LayoutParams(0, 1, 1f))
-        navRow.addView(navNext)
         val tutorialBtn = TextView(this).apply {
-            text = "教程加载中"
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
@@ -686,37 +446,6 @@ class OverlayService : Service() {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             visibility = View.GONE
         }
-        val switchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(2), dp(8), 0)
-            visibility = View.GONE
-        }
-        val edgeSwitch = TextView(this).apply {
-            text = "使用 Edge"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, 0, dp(16), 0)
-            setOnClickListener {
-                tutorialBrowser = "Edge"
-                tutorialFailHint = null
-                guidePrefs.edit().putString("browser_choice", "Edge").apply()
-                render()
-            }
-        }
-        val firefoxSwitch = TextView(this).apply {
-            text = "使用 火狐"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, 0, 0, 0)
-            setOnClickListener {
-                tutorialBrowser = "火狐"
-                tutorialFailHint = null
-                guidePrefs.edit().putString("browser_choice", "火狐").apply()
-                render()
-            }
-        }
-        switchRow.addView(edgeSwitch)
-        switchRow.addView(firefoxSwitch)
         val details = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -731,102 +460,6 @@ class OverlayService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, 0)
         }
-        // 第 7 步：复制地址卡片；大号「完成」在这里，点完永久不再出现
-        val addressTip = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(2))
-            visibility = View.GONE
-        }
-        val tipAddressRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val tipBadge = TextView(this).apply {
-            text = "第7/7步 · 复制地址并完成酒馆连接"
-            setTextColor(Color.parseColor("#9AA0A6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, 0, 0, dp(2))
-        }
-        val tipAddressLabel = TextView(this).apply {
-            text = "本机地址："
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        val tipAddressValue = TextView(this).apply {
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 1
-            setOnClickListener { copyLocalAddress(this) }
-        }
-        tipAddressRow.addView(tipAddressLabel)
-        tipAddressRow.addView(
-            tipAddressValue,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        val tipHint = TextView(this).apply {
-            val hintText = "① 点击上方蓝色地址直接复制，拉新窗口启动酒馆\n" +
-                "② 进入酒馆后，点击 🔌\n" +
-                "③ API 选择聊天补全 / Chat Completion → 聊天补全来源选择 Google AI Studio → 点击反向代理右边的 ⏷\n" +
-                "④ 复制好的地址粘贴进代理服务器 URL 栏，剩下的部分随便填"
-            val sp = SpannableString(hintText)
-            val apiStart = hintText.indexOf("API")
-            if (apiStart >= 0) {
-                sp.setSpan(
-                    StyleSpan(Typeface.BOLD),
-                    apiStart,
-                    apiStart + "API".length,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-            }
-            // 箭头用 14dp 的圆形 drawable 顶掉占位字符；drawable 读不到时保留 ⏷ 兜底
-            val arrowStart = hintText.indexOf("⏷")
-            val arrow = ContextCompat.getDrawable(this@OverlayService, R.drawable.ic_down_circle)
-            if (arrowStart >= 0 && arrow != null) {
-                arrow.setBounds(0, 0, dp(14), dp(14))
-                sp.setSpan(
-                    ImageSpan(arrow, ImageSpan.ALIGN_BASELINE),
-                    arrowStart,
-                    arrowStart + 1,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
-            }
-            text = sp
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(6), 0, dp(6))
-            setLineSpacing(dp(2).toFloat(), 1.15f)
-        }
-        val doneBtn = TextView(this).apply {
-            text = "✅ 完成"
-            setTextColor(Color.parseColor("#052E16"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            minHeight = dp(44)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#4ADE80"))
-            }
-            setOnClickListener { finishAddressTip() }
-        }
-        val tipFoot = TextView(this).apply {
-            text = "点击完成结束教程"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, dp(4), 0, 0)
-        }
-        // 地址在上、徽标在下：卡片第一行就是本机地址，避免跟顶部常驻地址行重复
-        addressTip.addView(tipAddressRow)
-        addressTip.addView(tipBadge)
-        addressTip.addView(tipHint)
-        addressTip.addView(
-            doneBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        addressTip.addView(tipFoot)
 
         // 操作行：报错 + 打开 App，始终可见
         val actionRow = LinearLayout(this).apply {
@@ -876,11 +509,6 @@ class OverlayService : Service() {
         }
         detailsScroll = scroll
 
-        val continueRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-
         // 展开态完整内容；收起时整块隐藏，只留下面那条横条
         val full = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -897,16 +525,9 @@ class OverlayService : Service() {
             )
         )
         full.addView(guide)
-        full.addView(badge)
         full.addView(tutorial)
-        full.addView(switchRow)
         full.addView(tutorialBtn)
         full.addView(tutorialAltBtn)
-        full.addView(navRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(30)
-        ).apply { topMargin = dp(6) })
-        full.addView(continueRow)
-        full.addView(addressTip)
         full.addView(actionRow)
         full.addView(
             scroll,
@@ -1057,14 +678,6 @@ class OverlayService : Service() {
             tutorialText = tutorial
             tutorialButton = tutorialBtn
             tutorialAltButton = tutorialAltBtn
-            tutorialContinueRow = continueRow
-            tutorialSwitchRow = switchRow
-            tutorialBadge = badge
-            tutorialNavRow = navRow
-            tutorialPrev = navPrev
-            tutorialNext = navNext
-            tutorialEdgeSwitch = edgeSwitch
-            tutorialFirefoxSwitch = firefoxSwitch
             detailsBox = details
             aiText = ai
             elapsedText = elapsed
@@ -1075,8 +688,6 @@ class OverlayService : Service() {
             miniAddress = miniAddressView
             proxyAddressRow = addressRow
             proxyAddressText = addressValue
-            addressTipBox = addressTip
-            addressTipValue = tipAddressValue
         }
     }
 
@@ -1094,8 +705,6 @@ class OverlayService : Service() {
         val wasOnlineBefore = sawOnlineThisRun
         if (snapshot.online) {
             if (snapshot.hasDeployed && !proxyEverOnline) proxyEverOnline = true
-            // 只有「先在线过、再掉线、又恢复」才算一次掉线事件；
-            // 服务刚拉起时那一次不算，否则重启几次悬浮窗就会误报频繁掉线
             if (offlineSince > 0L && !statusStale && wasOnlineBefore) {
                 recordDropRecovery(now, now - offlineSince)
             }
@@ -1104,36 +713,22 @@ class OverlayService : Service() {
         } else if (offlineSince == 0L) {
             offlineSince = now
         }
-        // 状态失联（App 进程被杀 / 主界面长时间没轮询）时不能断言「反代断线」，
-        // 否则服务刚拉起、第一次状态还没回来就会误报已掉线。
         val takeover = proxyEverOnline && !snapshot.online && !statusStale &&
             offlineSince > 0L && now - offlineSince >= offlineThresholdMs &&
             now - rebuiltAt >= rebuildGraceMs
 
-        // 老用户迁移：cookie_done 未写过时，等拿到真实服务状态再判定，避免升级被教程糊脸
-        if (!guidePrefs.contains("cookie_done") && snapshot.online) {
-            if (snapshot.accountsReady) {
-                cookieDone = true
-                forceGuideStage(4)
-            } else {
-                cookieDone = false
-            }
-        }
-        if (snapshot.accountsReady) {
+        // 按服务和账号的实际状态恢复进度，确认导入成功后直接关闭悬浮窗教程
+        val deploymentPrefs = SettingsRepository(applicationContext)
+        if (snapshot.accountsReady || deploymentPrefs.hasImportedAccount) {
             if (!cookieDone) cookieDone = true
-            // 只在没到 4 时才写，避免每次重绘都写一遍 SharedPreferences
-            if (guideStageMax < 4) forceGuideStage(4)
-        } else if (cookieDone && guideStageMax < 4) {
-            forceGuideStage(4)
+            if (deploymentPrefs.deploymentNotice) deploymentPrefs.dismissDeploymentNotice()
         }
 
+        val showDeploymentNotice = deploymentPrefs.deploymentNotice && !cookieDone && !snapshot.accountsReady && !reportMode
         val cookieMode = !cookieDone
-        val tavernMode = cookieDone && !tavernDone
-        val addressTipMode = cookieDone && tavernDone && !tavernAddressTipDone
-        val tutorialDone = cookieDone && tavernDone && tavernAddressTipDone
-        // 教程期间不做实时检测器：掉线只让状态点变灰，不拿断线卡顶掉当前步骤
+        val tutorialDone = cookieDone
         val showTakeover = takeover && !reportMode && tutorialDone
-        val guideMode = (cookieMode || tavernMode || addressTipMode || showTakeover) && !reportMode
+        val guideMode = (showDeploymentNotice || cookieMode || showTakeover) && !reportMode
         val needCookie = snapshot.online && !snapshot.accountsReady
 
         val color = when {
@@ -1150,7 +745,6 @@ class OverlayService : Service() {
         miniText?.text = "反代："
         miniAddress?.text = addressShown
         proxyAddressText?.text = addressShown
-        addressTipValue?.text = addressShown
 
         titleText?.text = when {
             snapshot.error != null -> "反代助手 · 出错了"
@@ -1163,14 +757,14 @@ class OverlayService : Service() {
 
         val offlineSec = if (offlineSince > 0L) ((now - offlineSince) / 1000L).coerceAtLeast(0L) else 0L
         stageText?.text = when {
-            showTakeover -> "已掉线 ${offlineSec} 秒 · 教程进度不会清零"
+            showTakeover -> "已掉线 ${offlineSec} 秒"
             statusStale -> "状态待同步 · 打开 App 刷新"
             snapshot.error != null -> "阶段：失败（${snapshot.error}）"
-            needCookie -> "阶段：服务已启动，还差导入 Cookie"
+            needCookie -> "阶段：反代服务已上线，请在「导入」页导入账号"
             snapshot.online -> "阶段：服务已启动"
             else -> "阶段：${snapshot.stage}"
         }
-        // 教程期不显示阶段行，避免和卡片抢位置
+        // 引导/断线卡期间隐藏阶段行，避免和卡片抢位置
         stageText?.visibility = if (guideMode) View.GONE else View.VISIBLE
 
         if (!reportMode) {
@@ -1193,7 +787,6 @@ class OverlayService : Service() {
                 lastErrorSolveButton?.visibility = View.GONE
             }
 
-            // 教程/断线卡期间只留一张卡；正常态才显示这一行引导
             guideText?.text = "👉 ${snapshot.guidance}"
             guideText?.setTextColor(Color.parseColor("#93C5FD"))
             guideText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1211,7 +804,6 @@ class OverlayService : Service() {
             "拖动可移动 · 点「🩺 报错」自动分析后台错误"
         }
 
-        // 向导模式精简悬浮窗：隐藏 AI 行与已用时行；报错放大（reportMode）照常显示
         if (!reportMode) {
             val guideVisibility = if (guideMode) View.GONE else View.VISIBLE
             aiText?.visibility = guideVisibility
@@ -1224,17 +816,8 @@ class OverlayService : Service() {
             detailsScroll?.visibility = View.GONE
         }
 
-        if (cookieDone) {
-            cookieClipLength = 0
-            tutorialBrowser = null
-            linkCopyConfirmShown = false
-            studioOpenError = null
-            studioOpenedAt = 0L
-            tutorialFailHint = null
-        }
-        val deploymentPrefs = SettingsRepository(applicationContext)
         when {
-            deploymentPrefs.deploymentNotice && !reportMode -> {
+            showDeploymentNotice -> {
                 if (deploymentPrefs.markDeploymentNoticeShown() && minimized) {
                     minimized = false
                     guidePrefs.edit().putBoolean("overlay_minimized", false).apply()
@@ -1242,24 +825,26 @@ class OverlayService : Service() {
                 renderTutorial(false)
                 tutorialText?.apply {
                     visibility = View.VISIBLE
-                    text = "反代服务已上线。请返回反代助手，在「账号」页获取 Cookie。"
+                    setTextColor(Color.parseColor("#DBEAFE"))
+                    background = tutorialPanelBackground()
+                    text = "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
                     setOnClickListener(null)
                 }
                 tutorialButton?.apply {
                     visibility = View.VISIBLE
                     isEnabled = true
                     alpha = 1f
-                    text = "返回反代助手"
+                    text = "前往导入页"
                     setOnClickListener {
-                        if (openApp(tab = 1)) deploymentPrefs.dismissDeploymentNotice()
+                        if (openApp(tab = MainActivity.TAB_IMPORT)) {
+                            deploymentPrefs.dismissDeploymentNotice()
+                        }
                     }
                 }
+                tutorialAltButton?.visibility = View.GONE
             }
             showTakeover -> {
                 renderTutorial(false)
-                renderTavernGuide(false)
-                renderAddressTip(false)
-                // 频繁掉线提示复用断线卡的位置，一次只出现一张卡
                 if (shouldWarnFrequentDrops(now)) {
                     guidePrefs.edit().putLong("drop_tip_shown_at", now).apply()
                     renderFrequentDropCard(dropCount(now))
@@ -1269,26 +854,10 @@ class OverlayService : Service() {
             }
             cookieMode -> {
                 renderTakeoverCard(false)
-                renderTavernGuide(false)
-                renderAddressTip(false)
                 renderTutorial(!reportMode)
-            }
-            tavernMode -> {
-                renderTakeoverCard(false)
-                renderTutorial(false)
-                renderAddressTip(false)
-                renderTavernGuide(!reportMode)
-            }
-            addressTipMode -> {
-                renderTakeoverCard(false)
-                renderTutorial(false)
-                renderTavernGuide(false)
-                renderAddressTip(!reportMode)
             }
             else -> {
                 renderTutorial(false)
-                renderTavernGuide(false)
-                renderAddressTip(false)
                 renderTakeoverCard(false)
             }
         }
@@ -1447,181 +1016,66 @@ class OverlayService : Service() {
         }
     }
 
-    /** 第 7 步点「完成」：教程永久结束。 */
-    private fun finishAddressTip() {
-        tavernAddressTipDone = true
-        render()
-        Toast.makeText(
-            this,
-            "教程已结束，从此不会再出现；若有遗忘的操作或其他问题，可去「解疑」页查看",
-            Toast.LENGTH_LONG
-        ).show()
-    }
-
-    /** 第 7 步：复制地址卡片，只在教程最后出现。 */
-    private fun renderAddressTip(show: Boolean) {
-        val box = addressTipBox ?: return
-        if (!show) {
-            box.visibility = View.GONE
-            proxyAddressRow?.visibility = View.VISIBLE
-            return
-        }
-        tutorialText?.visibility = View.GONE
-        tutorialButton?.visibility = View.GONE
-        tutorialAltButton?.visibility = View.GONE
-        tutorialBadge?.visibility = View.GONE
-        tutorialNavRow?.visibility = View.GONE
-        tutorialContinueRow?.visibility = View.GONE
-        tutorialSwitchRow?.visibility = View.GONE
-        // 卡片里已经有地址，隐藏顶部常驻地址行，避免同一地址出现两遍
-        proxyAddressRow?.visibility = View.GONE
-        box.visibility = View.VISIBLE
-    }
-
-    /** 悬浮窗教程：一次只显示当前一步，按检测到的浏览器给对应路径，控制在两三行内。 */
+    /** 悬浮窗简化引导：只保留部署与上线后前往「导入」页两阶段，账号导入确认后结束。 */
     private fun renderTutorial(show: Boolean) {
         val tut = tutorialText ?: return
         val btn = tutorialButton
         val altBtn = tutorialAltButton
-        val switchRow = tutorialSwitchRow
-        val continueRow = tutorialContinueRow
         if (!show) {
-            cookieViewStage = -1
             tut.visibility = View.GONE
-            tutorialBadge?.visibility = View.GONE
-            tutorialNavRow?.visibility = View.GONE
             btn?.visibility = View.GONE
             altBtn?.visibility = View.GONE
-            switchRow?.visibility = View.GONE
-            continueRow?.visibility = View.GONE
             return
         }
         tut.visibility = View.VISIBLE
+        tut.setTypeface(null, Typeface.NORMAL)
+        tut.background = tutorialPanelBackground()
+        tut.setOnClickListener(null)
 
         val snapshot = OverlayState.snapshot
-        val (edge, firefox) = browsersFromCache()
-        val detected = edge ?: firefox
-        // 已手动切换到某一类、但该类未安装时，回退到检测到的那一类
-        val chosen = when {
-            tutorialBrowser == "Edge" -> edge ?: detected
-            tutorialBrowser == "火狐" -> firefox ?: detected
-            // 记住用户上次手动选的浏览器；两个都装时不再无脑优先 Edge
-            guidePrefs.getString("browser_choice", "") == "Edge" && edge != null -> edge
-            guidePrefs.getString("browser_choice", "") == "火狐" && firefox != null -> firefox
-            else -> detected
-        }
-        if (tutorialBrowser != null && chosen?.first != tutorialBrowser) tutorialBrowser = chosen?.first
-        val browserLabel = chosen?.first
-        val browserPkg = chosen?.second
-        val bothInstalled = edge != null && firefox != null
         val repo = SettingsRepository(applicationContext)
-        val deployingNow = snapshot.deploying || OverlayState.deployStartedAt > 0L
+        val deployingNow = snapshot.deploying || OverlayState.deployStartedAt > 0L || repo.deploymentId.isNotEmpty()
         val everDeployed = snapshot.hasDeployed ||
             repo.hasDeployed ||
             repo.deploySucceeded ||
             proxyEverOnline
-        val firstDeploy = !everDeployed
-        val deployFailed = firstDeploy && snapshot.error != null && !snapshot.online
-        val deployed = everDeployed
 
-        val computed = when {
-            firstDeploy && (deployingNow || deployFailed) -> 0
-            cookieDone || snapshot.accountsReady -> 4
-            !deployed -> 0
-            cookieClipLength > 0 -> 4
-            chosen == null -> 1
-            // 先装扩展，再进合并卡（打开 AI Studio + 登录 + 导出 Cookie）
-            !guideExtInstalled -> 2
-            else -> 3
-        }
-        // 只有从没成功过才回 S0
-        if (!deployed && guideStageMax > 0) forceGuideStage(0)
-        // 浏览器被卸载：回到重新安装那一步，不能卡在扩展 / Cookie 卡（回退必须走 force）
-        if (deployed && chosen == null && guideStageMax >= 2) forceGuideStage(1)
-        // 升级迁移：老版本 3 是「扩展」步，合并后 3 是合并卡；扩展没确认过就退回第 2 步，避免跳过安装
-        if (!cookieDone && deployed && !guideExtInstalled && guideStageMax >= 3) forceGuideStage(2)
-        // 老版本最多存到 5（原第 6 步粘贴），合并后最高是 4；夹一下免得 when(view) 落到 else 把教程整块隐藏
-        if (guideStageMax > 4) forceGuideStage(4)
-        if (computed > guideStageMax) guideStageMax = computed
-        // 证据闸门：停在「粘贴」步必须有证据（剪贴板命中 JSON，或用户本次明确点过「去粘贴」），
-        // 否则退回合并卡（AI Studio + Cookie）——这正是升级后直接落在粘贴步的根因
-        if (!cookieDone && guideStageMax >= 4 && cookieClipLength <= 0 && !pasteStepConfirmed) {
-            forceGuideStage(3)
-        }
-        val stage = guideStageMax
-        // 回看定位：只允许停在 0..stage-1，超出即跟随最新
-        val rawView = if (cookieViewStage in 0 until stage) cookieViewStage else stage
-        // 已经跑通过一次的用户不再出现「部署」卡（含回看），避免被理解成要重新部署
-        val view = if (everDeployed && rawView == 0) 1 else rawView
-        val readonly = view < stage
-        cookieViewStage = if (readonly) view else -1
-        if (view != 1) tutorialFailHint = null
-        // 只有合并卡（AI Studio + Cookie）会用到复制链接的覆盖确认；切到别步就清掉
-        if (view != 3) {
-            linkCopyConfirmShown = false
-            studioOpenError = null
-        }
-
-        tut.setTypeface(null, Typeface.NORMAL)
-        tut.background = tutorialPanelBackground()
-        tut.setOnClickListener(null)
-        continueRow?.visibility = View.GONE
-        switchRow?.visibility =
-            if (view == 2 && bothInstalled && !readonly) View.VISIBLE else View.GONE
-        tutorialEdgeSwitch?.let {
-            it.setTextColor(Color.parseColor(if (browserLabel == "Edge") "#FDE047" else "#93C5FD"))
-            it.setTypeface(it.typeface, if (browserLabel == "Edge") Typeface.BOLD else Typeface.NORMAL)
-        }
-        tutorialFirefoxSwitch?.let {
-            it.setTextColor(Color.parseColor(if (browserLabel == "火狐") "#FDE047" else "#93C5FD"))
-            it.setTypeface(it.typeface, if (browserLabel == "火狐") Typeface.BOLD else Typeface.NORMAL)
-        }
-
-        tutorialBadge?.visibility = View.VISIBLE
-        tutorialBadge?.text = if (readonly) {
-            "已完成 · 第 ${view + 1} 步"
-        } else {
-            "第 ${view + 1}/7 步 · ${stageName(view)}"
-        }
-        tutorialPrev?.visibility = if (view > 0) View.VISIBLE else View.GONE
-        tutorialNext?.visibility = if (view < stage) View.VISIBLE else View.GONE
-        tutorialNavRow?.visibility = if (view > 0 || view < stage) View.VISIBLE else View.GONE
-        tutorialPrev?.setOnClickListener { cookieViewStage = (view - 1).coerceAtLeast(0); render() }
-        tutorialNext?.setOnClickListener {
-            cookieViewStage = if (view + 1 >= stage) -1 else view + 1
-            render()
-        }
-        btn?.isEnabled = !readonly
-        btn?.alpha = if (readonly) 0.5f else 1f
-        altBtn?.isEnabled = !readonly
-        altBtn?.alpha = if (readonly) 0.5f else 1f
-        tutorialEdgeSwitch?.isEnabled = !readonly
-        tutorialFirefoxSwitch?.isEnabled = !readonly
-
-        when (view) {
-            0 -> renderDeployStage(tut, btn, altBtn, continueRow)
-            1 -> renderBrowserStage(tut, btn, altBtn)
-            2 -> renderExtensionStage(tut, btn, altBtn, continueRow, browserLabel, browserPkg)
-            3 -> renderCookieStage(tut, btn, altBtn, continueRow, browserLabel, browserPkg)
-            4 -> renderPasteStage(tut, btn, altBtn, continueRow, browserPkg)
-            else -> renderTutorial(false)
-        }
-        if (readonly) {
-            continueRow?.visibility = View.GONE
-            switchRow?.visibility = View.GONE
+        when {
+            snapshot.online && !snapshot.accountsReady -> renderImportStage(tut, btn, altBtn)
+            deployingNow || !everDeployed -> renderDeployStage(tut, btn, altBtn)
+            else -> {
+                tut.text = "反代服务未运行。请启动服务后再导入。"
+                tut.setTextColor(Color.parseColor("#DBEAFE"))
+                btn?.visibility = View.VISIBLE
+                btn?.isEnabled = true
+                btn?.alpha = 1f
+                btn?.text = "启动反代"
+                btn?.setOnClickListener { startServiceFromOverlay() }
+                altBtn?.visibility = View.VISIBLE
+                altBtn?.isEnabled = true
+                altBtn?.alpha = 1f
+                altBtn?.text = "前往导入页"
+                altBtn?.setOnClickListener { openApp(tab = MainActivity.TAB_IMPORT) }
+            }
         }
     }
 
-    private fun stageName(stage: Int): String = when (stage) {
-        0 -> "部署"
-        1 -> "浏览器"
-        2 -> "扩展"
-        3 -> "AI Studio + Cookie"
-        4 -> "粘贴"
-        else -> "导入"
+    private fun renderImportStage(
+        tut: TextView,
+        btn: TextView?,
+        altBtn: TextView?
+    ) {
+        tut.setTextColor(Color.parseColor("#DBEAFE"))
+        tut.text = "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
+        btn?.visibility = View.VISIBLE
+        btn?.isEnabled = true
+        btn?.alpha = 1f
+        btn?.text = "前往导入页"
+        btn?.setOnClickListener { openApp(tab = MainActivity.TAB_IMPORT) }
+        altBtn?.visibility = View.GONE
     }
 
-    /** 断线卡：优先级高于教程卡，但只显示一块，不清空教程进度 */
+    /** 断线卡：优先级高于引导卡，但只显示一块 */
     private fun renderTakeoverCard(show: Boolean) {
         val tut = tutorialText ?: return
         val btn = tutorialButton
@@ -1630,10 +1084,6 @@ class OverlayService : Service() {
             tut.visibility = View.GONE
             btn?.visibility = View.GONE
             altBtn?.visibility = View.GONE
-            tutorialBadge?.visibility = View.GONE
-            tutorialNavRow?.visibility = View.GONE
-            tutorialContinueRow?.visibility = View.GONE
-            tutorialSwitchRow?.visibility = View.GONE
             return
         }
         val sec = if (offlineSince > 0L) {
@@ -1642,19 +1092,19 @@ class OverlayService : Service() {
             0L
         }
         tut.visibility = View.VISIBLE
-        tut.text = "反代断线了（已掉线 $sec 秒）\n服务没在跑，教程进度不会清零"
+        tut.text = "反代断线了（已掉线 $sec 秒）\n服务未在运行，可点击下方按钮重新启动"
         tut.setTextColor(Color.parseColor("#FCA5A5"))
         tut.background = tutorialPanelBackground()
         btn?.visibility = View.VISIBLE
+        btn?.isEnabled = true
+        btn?.alpha = 1f
         btn?.text = "启动反代"
         btn?.setOnClickListener { startServiceFromOverlay() }
         altBtn?.visibility = View.VISIBLE
+        altBtn?.isEnabled = true
+        altBtn?.alpha = 1f
         altBtn?.text = "诊断"
         altBtn?.setOnClickListener { runDiagnose() }
-        tutorialBadge?.visibility = View.GONE
-        tutorialNavRow?.visibility = View.GONE
-        tutorialContinueRow?.visibility = View.GONE
-        tutorialSwitchRow?.visibility = View.GONE
     }
 
     /** 频繁掉线提示：复用断线卡的位置，不新增第二张卡。 */
@@ -1673,6 +1123,8 @@ class OverlayService : Service() {
         tut.background = tutorialPanelBackground()
         tut.setOnClickListener(null)
         btn?.visibility = View.VISIBLE
+        btn?.isEnabled = true
+        btn?.alpha = 1f
         btn?.text = "打开 Termux"
         btn?.setOnClickListener {
             if (!TermuxBridge.openTermux(this)) {
@@ -1680,12 +1132,10 @@ class OverlayService : Service() {
             }
         }
         altBtn?.visibility = View.VISIBLE
+        altBtn?.isEnabled = true
+        altBtn?.alpha = 1f
         altBtn?.text = "知道了"
         altBtn?.setOnClickListener { ackDropTip() }
-        tutorialBadge?.visibility = View.GONE
-        tutorialNavRow?.visibility = View.GONE
-        tutorialContinueRow?.visibility = View.GONE
-        tutorialSwitchRow?.visibility = View.GONE
     }
 
     // ── P1 频繁掉线统计 ────────────────────────────────────────────────────────
@@ -1760,10 +1210,8 @@ class OverlayService : Service() {
     private fun renderDeployStage(
         tut: TextView,
         btn: TextView?,
-        altBtn: TextView?,
-        continueRow: LinearLayout?
+        altBtn: TextView?
     ) {
-        continueRow?.visibility = View.GONE
         tut.setOnClickListener(null)
         tut.setTextColor(Color.parseColor("#DBEAFE"))
         val installed = isPackageInstalled(TermuxBridge.TERMUX_PACKAGE)
@@ -1789,279 +1237,10 @@ class OverlayService : Service() {
             }
         }
         altBtn?.visibility = if (pending) View.VISIBLE else View.GONE
+        altBtn?.isEnabled = true
+        altBtn?.alpha = 1f
         altBtn?.text = "返回反代助手"
-        altBtn?.setOnClickListener { openApp(tab = 0) }
-    }
-
-    /** 第 2 步：装支持扩展的浏览器；检测到包名会自动跳到下一步。 */
-    private fun renderBrowserStage(
-        tut: TextView,
-        btn: TextView?,
-        altBtn: TextView?
-    ) {
-        tut.text = "下载并安装支持拓展程序的浏览器"
-        tut.setTextColor(Color.parseColor("#DBEAFE"))
-        tut.setOnClickListener { refreshBrowserCache(); render() }
-        btn?.visibility = View.VISIBLE
-        btn?.text = "下载Edge（官网）"
-        btn?.setOnClickListener { TermuxBridge.openUrl(this, TermuxBridge.URL_EDGE_ANDROID) }
-        altBtn?.visibility = View.VISIBLE
-        altBtn?.text = "下载火狐（play商店）"
-        altBtn?.setOnClickListener { TermuxBridge.openUrl(this, TermuxBridge.URL_FIREFOX_PLAY_STORE) }
-    }
-
-    /**
-     * 第 4 步：一张卡走完打开 AI Studio、登录、切 Playground、导出 Cookie。
-     * 网络前提已经放在教程第一张卡（S0），这里不再重复整句。
-     */
-    private fun renderCookieStage(
-        tut: TextView,
-        btn: TextView?,
-        altBtn: TextView?,
-        continueRow: LinearLayout?,
-        browserLabel: String?,
-        browserPkg: String?
-    ) {
-        val label = browserLabel ?: "Edge"
-        continueRow?.visibility = View.GONE
-        tut.setOnClickListener(null)
-        val menuPath = if (label == "火狐") {
-            "④ 点击右上「⋮」→ 扩展 → Cookie-Editor"
-        } else {
-            "④ 点击底部「≡」→ 扩展 → Cookie-Editor"
-        }
-        val exportPath = if (label == "火狐") {
-            "⑤ 火狐版：点击右下角图标 → JSON，复制 Cookie"
-        } else {
-            "⑤ Edge 版：滑到页面最右端 → 点击右下角图标 → JSON，复制 Cookie"
-        }
-        tut.text = "① 点击下面按钮打开 AI Studio\n" +
-            "② 点击 Get started / 开始使用 进行账号登录\n" +
-            "③ 点击网页左上角三横杠「≡」，切换到 Playground 页面\n" +
-            "$menuPath\n" +
-            "$exportPath\n\n" +
-            "▸ 若拥有多个账号：在 AI Studio 页面左上角点「☰」打开侧边栏 → 拉到最下方点头像 → 点「切换账号」→ 登录其他账号。登录多个账号后，Cookie-Editor 可以一次抓取全部账号的 Cookie，不用一个个导出"
-        tut.setTextColor(Color.parseColor("#DBEAFE"))
-
-        // 复制链接会覆盖剪贴板里的 Cookie：覆盖前先确认一次
-        if (linkCopyConfirmShown) {
-            tut.text = "⚠️ 剪贴板里已经有疑似 Cookie 的内容。\n" +
-                "再复制「AI Studio 链接」会把它覆盖成网址，\n" +
-                "刚导出好的 Cookie 就得重新导一次。"
-            tut.setTextColor(Color.parseColor("#FDE68A"))
-            btn?.visibility = View.VISIBLE
-            btn?.text = "仍然复制链接"
-            btn?.setOnClickListener {
-                TermuxBridge.copyToClipboard(this, "AI Studio 链接", TermuxBridge.URL_AISTUDIO)
-                linkCopyConfirmShown = false
-                Toast.makeText(this, "AI Studio 链接已复制（剪贴板里的 Cookie 已被替换）", Toast.LENGTH_LONG).show()
-                render()
-            }
-            altBtn?.visibility = View.VISIBLE
-            altBtn?.text = "取消"
-            altBtn?.setOnClickListener {
-                linkCopyConfirmShown = false
-                render()
-            }
-            renderTutorialActionLink(continueRow, "去粘贴 →", primary = true) {
-                pasteStepConfirmed = true
-                guideStageMax = 4
-                render()
-            }
-            return
-        }
-
-        // 打开结果直接写在卡里：成功说「已打开」，失败给红字
-        val openedRecently = studioOpenedAt > 0L && System.currentTimeMillis() - studioOpenedAt < 60_000L
-        val openError = studioOpenError
-        when {
-            openError != null -> {
-                tut.text = "⚠️ $openError\n\n${tut.text}"
-                tut.setTextColor(Color.parseColor("#FCA5A5"))
-            }
-            openedRecently -> {
-                tut.text = "✅ 已用 $label 打开 AI Studio\n${tut.text}"
-                tut.setTextColor(Color.parseColor("#86EFAC"))
-            }
-        }
-
-        btn?.visibility = View.VISIBLE
-        btn?.text = if (label == "火狐") "用火狐打开 AI Studio" else "用 Edge 打开 AI Studio"
-        btn?.setOnClickListener {
-            val ok = openAiStudio(browserPkg)
-            if (ok) {
-                studioOpenError = null
-            } else {
-                studioOpenError = "没能打开浏览器，链接已复制，请手动粘贴到地址栏"
-                Toast.makeText(this, "没能打开浏览器，链接已复制到剪贴板", Toast.LENGTH_LONG).show()
-            }
-            render()
-        }
-        altBtn?.visibility = View.VISIBLE
-        altBtn?.text = "复制 AI Studio 链接"
-        altBtn?.setOnClickListener {
-            if (cookieClipLength > 0) {
-                linkCopyConfirmShown = true
-                render()
-            } else {
-                TermuxBridge.copyToClipboard(this, "AI Studio 链接", TermuxBridge.URL_AISTUDIO)
-                Toast.makeText(this, "AI Studio 链接已复制", Toast.LENGTH_SHORT).show()
-            }
-        }
-        // 手动推进是主路径，不再依赖剪贴板自动检测
-        renderTutorialActionLink(continueRow, "去粘贴 →", primary = true) {
-            pasteStepConfirmed = true
-            guideStageMax = 4
-            render()
-        }
-    }
-
-    /** 酒馆向导：账号就绪后引导在 Termux 新会话启动酒馆；最后一步是「下一步」，不是「完成」。 */
-    private fun renderTavernGuide(show: Boolean) {
-        val tut = tutorialText ?: return
-        val btn = tutorialButton
-        val altBtn = tutorialAltButton
-        val continueRow = tutorialContinueRow
-        val switchRow = tutorialSwitchRow
-        if (!show) {
-            tut.visibility = View.GONE
-            btn?.visibility = View.GONE
-            altBtn?.visibility = View.GONE
-            continueRow?.visibility = View.GONE
-            switchRow?.visibility = View.GONE
-            tutorialBadge?.visibility = View.GONE
-            tutorialNavRow?.visibility = View.GONE
-            return
-        }
-        tut.visibility = View.VISIBLE
-        tutorialBadge?.visibility = View.VISIBLE
-        tutorialBadge?.text = "第 6/7 步 · Termux 双窗口"
-        tutorialNavRow?.visibility = View.GONE
-        switchRow?.visibility = View.GONE
-        continueRow?.visibility = View.GONE
-
-        val steps = "① 打开 Termux\n" +
-            "② 从屏幕左边缘向右滑，拉出白色小窗\n" +
-            "③ 点 NEW SESSION\n" +
-            "④ 在新窗口输入你的酒馆启动命令（示例：bash start.sh）\n" +
-            "⑤ 以后每次用反代都保持两个窗口：一个跑反代，一个跑酒馆"
-        tut.text = if (tavernFailHint) "未能打开 Termux，请手动从桌面启动\n\n$steps" else steps
-        tut.setTextColor(
-            Color.parseColor(if (tavernFailHint) "#FCA5A5" else "#DBEAFE")
-        )
-        tut.background = tutorialPanelBackground()
-        btn?.visibility = View.VISIBLE
-        btn?.text = "打开 Termux"
-        btn?.setOnClickListener {
-            tavernFailHint = !TermuxBridge.openTermux(this)
-            render()
-        }
-        altBtn?.visibility = View.GONE
-        // 「下一步」进入第 7 步「复制地址并完成」；大号「完成」在那一张卡里
-        renderTutorialActionLink(continueRow, "下一步 →", primary = true) {
-            tavernDone = true
-            render()
-        }
-    }
-
-    /** 第 5 步：回账号页粘贴导入（App 前台读剪贴板，比悬浮窗后台读可靠）。 */
-    private fun renderPasteStage(
-        tut: TextView,
-        btn: TextView?,
-        altBtn: TextView?,
-        continueRow: LinearLayout?,
-        browserPkg: String?
-    ) {
-        continueRow?.visibility = View.GONE
-        tut.text = "如果已经成功导出 Cookie，点击下方按钮一键粘贴到 App 剪贴板。\n" +
-            "若跳转后剪贴板没有东西，则手动长按粘贴。\n" +
-            "尽量不要用输入法自带剪切板，一般会有字数上限，无法完整粘贴。"
-        tut.setTextColor(Color.parseColor(if (highlightPulse) "#FDE047" else "#86EFAC"))
-        tut.setTypeface(null, Typeface.BOLD)
-        tut.background = GradientDrawable().apply {
-            cornerRadius = dp(8).toFloat()
-            setColor(Color.parseColor(if (highlightPulse) "#33FDE047" else "#2A22C55E"))
-            setStroke(dp(1), Color.parseColor("#66FDE047"))
-        }
-        btn?.visibility = View.VISIBLE
-        btn?.text = "打开App并粘贴Cookie"
-        btn?.setOnClickListener { openApp(tab = 1, pasteFromClipboard = true) }
-        altBtn?.visibility = View.VISIBLE
-        altBtn?.text = "重新导出Cookie"
-        altBtn?.setOnClickListener { openAiStudio(browserPkg) }
-    }
-
-    /** 第 3 步：装 Cookie-Editor；安卓读不到扩展列表，只能「装好了」或剪贴板反推。 */
-    private fun renderExtensionStage(
-        tut: TextView,
-        btn: TextView?,
-        altBtn: TextView?,
-        continueRow: LinearLayout?,
-        browserLabel: String?,
-        browserPkg: String?
-    ) {
-        val label = browserLabel ?: "Edge"
-        tut.text = "点击下方按钮跳转页面安装Cookie-Editor\n" +
-            "若无法成功安装，则点击复制链接手动跳转安装"
-        tut.setTextColor(Color.parseColor("#DBEAFE"))
-        val addonUrl = browserAddonUrl(label)
-        btn?.visibility = View.VISIBLE
-        btn?.text = if (label == "火狐") "用火狐打开安装页" else "用 Edge 打开安装页"
-        btn?.setOnClickListener {
-            val ok = if (browserPkg.isNullOrBlank()) {
-                TermuxBridge.openUrl(this, addonUrl)
-            } else {
-                TermuxBridge.openUrlInPackage(this, addonUrl, browserPkg)
-            }
-            if (!ok) {
-                Toast.makeText(this, "没能打开安装页，请点「复制链接」手动粘贴", Toast.LENGTH_LONG).show()
-                render()
-            }
-        }
-        altBtn?.visibility = View.VISIBLE
-        altBtn?.text = "复制链接"
-        altBtn?.setOnClickListener {
-            TermuxBridge.copyToClipboard(this, "Cookie-Editor ${label}扩展链接", addonUrl)
-        }
-        tut.setOnClickListener(null)
-        renderTutorialActionLink(continueRow, "装好了 →") {
-            guideExtInstalled = true
-            guideStageMax = 3
-            tutorialFailHint = null
-            render()
-        }
-    }
-
-    /**
-     * 教程卡底部的手动推进链接（只给自动检测不到的那一步用）。
-     * primary = true 时做成醒目的主按钮：剪贴板在后台读不到时，这就是唯一可靠的推进路径。
-     */
-    private fun renderTutorialActionLink(
-        host: LinearLayout?,
-        text: String,
-        primary: Boolean = false,
-        action: () -> Unit
-    ) {
-        host ?: return
-        host.removeAllViews()
-        val link = TextView(this).apply {
-            this.text = text
-            setTextColor(Color.parseColor(if (primary) "#86EFAC" else "#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (primary) 13f else 11f)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            if (primary) {
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding(dp(10), dp(7), dp(10), dp(7))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(Color.parseColor("#1F22C55E"))
-                    setStroke(dp(1), Color.parseColor("#8622C55E"))
-                }
-            }
-            setOnClickListener { action() }
-        }
-        host.addView(link)
-        host.visibility = View.VISIBLE
+        altBtn?.setOnClickListener { openApp(tab = MainActivity.TAB_SETUP) }
     }
 
     private fun tutorialPanelBackground(): GradientDrawable = GradientDrawable().apply {
@@ -2069,77 +1248,13 @@ class OverlayService : Service() {
         setColor(Color.parseColor("#14FFFFFF"))
     }
 
-    /** 同时返回两类浏览器，用于两个都装时的「使用 Edge / 使用 火狐」切换。 */
-    private fun detectBrowsers(): Pair<Pair<String, String>?, Pair<String, String>?> {
-        fun installed(pkg: String): Boolean = runCatching { packageManager.getPackageInfo(pkg, 0) }.isSuccess
-        val edge = listOf(
-            TermuxBridge.PACKAGE_EDGE, TermuxBridge.PACKAGE_EDGE_BETA, TermuxBridge.PACKAGE_EDGE_CANARY
-        ).firstOrNull { installed(it) }?.let { "Edge" to it }
-        val firefox = listOf(
-            TermuxBridge.PACKAGE_FIREFOX, TermuxBridge.PACKAGE_FIREFOX_BETA, TermuxBridge.PACKAGE_FIREFOX_NIGHTLY
-        ).firstOrNull { installed(it) }?.let { "火狐" to it }
-        return edge to firefox
-    }
-
-    private fun browserAddonUrl(label: String?): String =
-        if (label == "火狐") TermuxBridge.URL_COOKIE_EDITOR_FIREFOX_ANDROID else TermuxBridge.URL_COOKIE_EDITOR_EDGE
-
-    /** 取火狐主版本号（如 130.0 / 132.0b9 → 130 / 132）；读不到返回 0。 */
-    private fun firefoxMajorVersion(pkg: String?): Int {
-        if (pkg.isNullOrBlank()) return 0
-        val v = runCatching { packageManager.getPackageInfo(pkg, 0).versionName }.getOrNull().orEmpty()
-        return v.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-    }
-
-    /** 读回上次检测到的浏览器包名，服务重启后继续用，不重新探测。 */
-    private fun loadBrowserCache() {
-        edgePkgCache = guidePrefs.getString("browser_edge_pkg", "").orEmpty()
-        firefoxPkgCache = guidePrefs.getString("browser_firefox_pkg", "").orEmpty()
-    }
-
-    /** 只在 onCreate / 解锁 / S0 点「重新检测」时调用；探测失败保留旧缓存，不清空。 */
-    private fun refreshBrowserCache() {
-        val found = detectBrowsers()
-        found.first?.let {
-            edgePkgCache = it.second
-            guidePrefs.edit().putString("browser_edge_pkg", it.second).apply()
-        }
-        found.second?.let {
-            firefoxPkgCache = it.second
-            guidePrefs.edit().putString("browser_firefox_pkg", it.second).apply()
-        }
-    }
-
-    /** 渲染只看缓存，避免每次重绘都探测导致退回 S0；但缓存里的包已卸载时必须作废，否则会一直给错浏览器。 */
-    private fun browsersFromCache(): Pair<Pair<String, String>?, Pair<String, String>?> {
-        if (edgePkgCache.isNotEmpty() && !isPackageInstalled(edgePkgCache)) {
-            edgePkgCache = ""
-            guidePrefs.edit().remove("browser_edge_pkg").apply()
-        }
-        if (firefoxPkgCache.isNotEmpty() && !isPackageInstalled(firefoxPkgCache)) {
-            firefoxPkgCache = ""
-            guidePrefs.edit().remove("browser_firefox_pkg").apply()
-        }
-        val edge = edgePkgCache.takeIf { it.isNotEmpty() }?.let { "Edge" to it }
-        val firefox = firefoxPkgCache.takeIf { it.isNotEmpty() }?.let { "火狐" to it }
-        return edge to firefox
-    }
-
     private fun isPackageInstalled(pkg: String): Boolean =
         runCatching { packageManager.getPackageInfo(pkg, 0) }.isSuccess
 
-    /** Cookie-Editor 导出的 JSON 是 name/value 数组，用这个特征判断剪贴板里是不是它。 */
-    private fun looksLikeCookieJson(text: String): Boolean {
-        val t = text.trimStart()
-        if (!t.startsWith("[") && !t.startsWith("{")) return false
-        return t.contains("\"name\"") && t.contains("\"value\"")
-    }
-
-    private fun openApp(tab: Int? = null, pasteFromClipboard: Boolean = false): Boolean {
+    private fun openApp(tab: Int? = null): Boolean {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (tab != null) putExtra(MainActivity.EXTRA_TAB, tab)
-            if (pasteFromClipboard) putExtra(MainActivity.EXTRA_ACCOUNTS_PASTE, true)
         }
         val ok = runCatching { startActivity(intent) }.isSuccess
         if (!ok) {
@@ -2170,54 +1285,6 @@ class OverlayService : Service() {
             putExtra(MainActivity.EXTRA_START_SERVICE, true)
         }
         runCatching { startActivity(intent) }
-    }
-
-    /**
-     * 打开 AI Studio：一次点击就要有结果。
-     * 校验包是否真的能打开 → 定向打开 → 回退默认浏览器 → 全部失败时复制链接兜底。
-     * 返回 false 表示所有打开方式都失败，调用方必须给红字 / Toast（链接此时已复制好）。
-     */
-    private fun openAiStudio(browserPkg: String?): Boolean {
-        val url = TermuxBridge.URL_AISTUDIO
-        val pkg = browserPkg?.takeIf { it.isNotBlank() }
-        if (pkg != null) {
-            val installed = isPackageInstalled(pkg)
-            val canOpen = installed && TermuxBridge.canOpenUrl(this, url, pkg)
-            LogCollector.append("[引导] 定向打开 AI Studio：pkg=$pkg installed=$installed canOpen=$canOpen")
-            if (!installed) {
-                // 包已卸载 / 被禁用：清掉缓存，回退到「装浏览器」那一步
-                if (edgePkgCache == pkg) {
-                    edgePkgCache = ""
-                    guidePrefs.edit().remove("browser_edge_pkg").apply()
-                }
-                if (firefoxPkgCache == pkg) {
-                    firefoxPkgCache = ""
-                    guidePrefs.edit().remove("browser_firefox_pkg").apply()
-                }
-                forceGuideStage(minOf(guideStageMax, 1))
-                LogCollector.append("[引导] 浏览器 $pkg 已不可用，回到「装浏览器」步")
-            } else if (canOpen && TermuxBridge.openUrlInPackage(this, url, pkg)) {
-                studioOpenedAt = System.currentTimeMillis()
-                studioOpenError = null
-                LogCollector.append("[引导] 已用 $pkg 打开 AI Studio")
-                return true
-            } else if (TermuxBridge.openUrl(this, url)) {
-                studioOpenedAt = System.currentTimeMillis()
-                studioOpenError = null
-                LogCollector.append("[引导] 定向失败，已用默认浏览器打开 AI Studio")
-                return true
-            }
-        } else if (TermuxBridge.openUrl(this, url)) {
-            studioOpenedAt = System.currentTimeMillis()
-            studioOpenError = null
-            LogCollector.append("[引导] 已用默认浏览器打开 AI Studio")
-            return true
-        }
-
-        // 全部失败：至少把链接复制好，保证有兜底
-        TermuxBridge.copyToClipboard(this, "AI Studio 链接", url)
-        LogCollector.append("[引导] 打开 AI Studio 全部失败，已复制链接兜底")
-        return false
     }
 
     /** 使用已回传的 Termux 日志、服务状态和用户选中的 AI 书签。 */
@@ -2392,9 +1459,6 @@ class OverlayService : Service() {
         @Volatile
         var isRunning: Boolean = false
             private set
-
-        /** 引导状态 schema：2 = 按证据重算，不再照搬旧 cookie_max_stage=4 */
-        private const val GUIDE_SCHEMA = 2
 
         /** P1 频繁掉线：10 分钟内 >= 3 次，或 30 分钟内累计离线 >= 90 秒 */
         private const val DROP_WINDOW_MS = 10 * 60_000L

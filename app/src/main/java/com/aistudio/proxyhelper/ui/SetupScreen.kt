@@ -90,6 +90,7 @@ fun SetupScreen(
     onCopyText: (String, String) -> Unit,
     onOpenConsole: () -> Unit,
     onGoToAccounts: () -> Unit,
+    onGoToImport: () -> Unit,
     onGoToClients: () -> Unit,
     onOpenGuide: () -> Unit,
     onAiAssist: () -> Unit,
@@ -139,6 +140,7 @@ fun SetupScreen(
         NextStepsCard(
             uiState = uiState,
             onGoToAccounts = onGoToAccounts,
+            onGoToImport = onGoToImport,
             onGoToClients = onGoToClients,
             onOpenGuide = onOpenGuide
         )
@@ -436,7 +438,7 @@ private fun hintForError(err: String, verdict: NetworkVerdict?): String = when {
     err.contains("梯子") ->
         "请确认梯子/VPN 已开启；若用本地代理，去「高级设置 → 网络代理」填写（如 http://127.0.0.1:7890），再点「重新安装」或「启动反代」。"
     err.contains("403") ->
-        "先确认能正常打开 Google，再重新用 Cookie-Editor 导出并导入 Cookie。"
+        "请确认网络能正常访问 Google，再到「导入」页重新登录 AI Studio 或导入 Cookie。"
     err.contains("端口") ->
         "去「高级设置」把端口改成 1024 以上（推荐 8080），再启动。"
     err.contains("存储") ->
@@ -953,6 +955,7 @@ private fun ServiceStatusCard(
 private fun NextStepsCard(
     uiState: MainUiState,
     onGoToAccounts: () -> Unit,
+    onGoToImport: () -> Unit,
     onGoToClients: () -> Unit,
     onOpenGuide: () -> Unit
 ) {
@@ -968,10 +971,10 @@ private fun NextStepsCard(
 
     when {
         !accountReady -> {
-            title = "下一步 ①：导入 Google Cookie"
-            desc = "服务已上线！现在去「账号」页粘贴 Cookie-Editor 导出的 JSON，导入后就能刷出模型。"
-            actionLabel = "去导入 Cookie"
-            action = onGoToAccounts
+            title = "下一步 ①：登录 AI Studio 或导入 Cookie"
+            desc = "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
+            actionLabel = "前往导入页"
+            action = onGoToImport
         }
         else -> {
             title = "全部就绪 ✅"
@@ -1022,8 +1025,8 @@ private fun NextStepsCard(
                 ) {
                     Text(actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                TextButton(onClick = onOpenGuide) {
-                    Text("使用说明", maxLines = 1)
+                TextButton(onClick = if (accountReady) onGoToAccounts else onOpenGuide) {
+                    Text(if (accountReady) "查看账号" else "使用说明", maxLines = 1)
                 }
             }
         }

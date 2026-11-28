@@ -68,6 +68,10 @@ data class MainUiState(
     val agentAnswer: String? = null,
     val importingCookie: Boolean = false,
     val lastImportResult: ImportResult? = null,
+    val lastImportFromBuiltIn: Boolean = false,
+    val lastImportSeq: Long = 0L,
+    val showViewAccountsAction: Boolean = false,
+    val navigateToAccountsSeq: Long = 0L,
     val snackbarMessage: String? = null,
     val showPasteDialog: Boolean = false,
     val pasteDialogCommand: String = "",
@@ -141,6 +145,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     init {
+        if (!settingsRepo.hasImportedAccount &&
+            application.getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
+                .getBoolean("cookie_done", false)
+        ) {
+            settingsRepo.hasImportedAccount = true
+        }
         startStatusPolling()
         viewModelScope.launch {
             OverlayState.lastErrorState.collect { (finding, at) ->
@@ -267,6 +277,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (status.online) {
                 settingsRepo.lastOnlineAt = System.currentTimeMillis()
+                if (status.accounts.isNotEmpty()) {
+                    markImportConfirmed()
+                }
             }
             if (!status.online && (!silent || wasOnline)) {
                 judgeNetworkOnce()
@@ -284,7 +297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val verdict = state.networkVerdict
         val guidance = when {
             status.online && status.accounts.isEmpty() ->
-                "服务已启动！下一步：去「账号」页导出并粘贴 Cookie，之后就能用 AI Studio 反代"
+                "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
             status.online -> "反代运行中 · 本机地址可在悬浮窗复制"
             !status.online && verdict != null -> verdict.message
             visibleError != null && visibleError.contains("403") ->
@@ -813,12 +826,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = "已复制$label：$text") }
     }
 
+    private fun markImportConfirmed() {
+        settingsRepo.hasImportedAccount = true
+        val guidePrefs = getApplication<Application>()
+            .getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
+        if (!guidePrefs.getBoolean("cookie_done", false)) {
+            guidePrefs.edit().putBoolean("cookie_done", true).apply()
+        }
+    }
+
     /**
      * 导入 Cookie。提交给反代服务之前先做一次纯本地结构预检（不联网）：
      * 复制成链接、JSON 被截断、只有游客 Cookie 这些问题当场拦下并给出可执行提示；
      * 服务端返回「未探测到有效已登录 Google 账号」时，翻译成检查清单而不是只显示原文。
      */
     fun importCookies(rawCookies: String, probeMultiAccount: Boolean, namePrefix: String?) {
+        if (_uiState.value.importingCookie) return
         val preflight = CookiePreflight.inspect(rawCookies)
         if (!preflight.ok) {
             val tip = preflight.errorChecklist ?: "这份内容不像 AI Studio 登录 Cookie"
@@ -830,6 +853,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     importingCookie = false,
                     lastImportResult = ImportResult(success = false, message = tip),
+                    lastImportFromBuiltIn = false,
+                    lastImportSeq = it.lastImportSeq + 1L,
+                    showViewAccountsAction = false,
                     snackbarMessage = "这份内容不像 AI Studio 登录 Cookie，已拦下（详见下方提示）"
                 )
             }
@@ -838,8 +864,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 只记字段名与域名，绝不记 value
         LogCollector.append("[导入] 预检通过：${preflight.debugSummary()}")
 
+        val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
         viewModelScope.launch {
-            _uiState.update { it.copy(importingCookie = true, lastImportResult = null) }
+            _uiState.update {
+                it.copy(
+                    importingCookie = true,
+                    lastImportResult = null,
+                    showViewAccountsAction = false
+                )
+            }
             val settings = _uiState.value.settings
             val res = if (probeMultiAccount) {
                 apiClient.probeAndImportCookies(settings, rawCookies, namePrefix)
@@ -851,17 +884,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 res.copy(message = CookiePreflight.translateServerError(res.message))
             }
+            if (res.success) {
+                markImportConfirmed()
+                refreshServiceStatus(silent = true)
+            } else {
+                LogCollector.append("[导入] 服务端拒绝：${res.message.lineSequence().firstOrNull().orEmpty()}")
+            }
             _uiState.update {
                 it.copy(
                     importingCookie = false,
                     lastImportResult = shown,
+                    lastImportFromBuiltIn = false,
+                    lastImportSeq = it.lastImportSeq + 1L,
+                    showViewAccountsAction = res.success && hadAccountBefore,
+                    navigateToAccountsSeq = if (res.success && !hadAccountBefore) {
+                        it.navigateToAccountsSeq + 1L
+                    } else {
+                        it.navigateToAccountsSeq
+                    },
                     snackbarMessage = shown.message
                 )
             }
-            if (res.success) {
-                refreshServiceStatus(silent = true)
-            } else {
-                LogCollector.append("[导入] 服务端拒绝：${res.message}")
+        }
+    }
+
+    /** 处理内置全屏登录页面确认导入后的脱敏结果。 */
+    fun onBuiltInLoginResult(success: Boolean, message: String, importedCount: Int = if (success) 1 else 0) {
+        val cleanMsg = message.ifBlank {
+            if (success) "账号已导入本机反代。" else "导入失败。请检查反代服务后重试。"
+        }
+        if (success) {
+            val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
+            markImportConfirmed()
+            refreshServiceStatus(silent = true)
+            _uiState.update {
+                it.copy(
+                    importingCookie = false,
+                    lastImportResult = ImportResult(
+                        success = true,
+                        message = cleanMsg,
+                        importedCount = importedCount.coerceAtLeast(1)
+                    ),
+                    lastImportFromBuiltIn = true,
+                    lastImportSeq = it.lastImportSeq + 1L,
+                    showViewAccountsAction = hadAccountBefore,
+                    navigateToAccountsSeq = if (!hadAccountBefore) {
+                        it.navigateToAccountsSeq + 1L
+                    } else {
+                        it.navigateToAccountsSeq
+                    },
+                    snackbarMessage = cleanMsg
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    importingCookie = false,
+                    lastImportResult = ImportResult(
+                        success = false,
+                        message = cleanMsg,
+                        importedCount = 0
+                    ),
+                    lastImportFromBuiltIn = true,
+                    lastImportSeq = it.lastImportSeq + 1L,
+                    showViewAccountsAction = false,
+                    snackbarMessage = cleanMsg
+                )
             }
         }
     }
@@ -879,6 +967,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsRepo.hasDeployed = true
                 settingsRepo.deploySucceeded = true
                 OverlayState.deployStartedAt = 0L
+            }
+            if (status.online && status.accounts.isNotEmpty()) {
+                markImportConfirmed()
             }
             val msg = if (!showToast) {
                 null

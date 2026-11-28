@@ -96,41 +96,12 @@ fun UsageScreen(
         // ── ② AI 排障助手（默认只露标题，点开才是完整排障窗口）──
         agentContent()
 
-        // ── ③ Termux 多开窗口教程（默认收起）──
-        UsageCollapsibleCard(title = "Termux 多开窗口教程") {
-            Text(
-                text = "① 打开 Termux",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "② 从屏幕左边缘向右滑，拉出白色小窗",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "③ 点 NEW SESSION",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "④ 在新窗口输入你的酒馆启动命令（示例：bash start.sh）",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "⑤ 以后每次用反代都保持两个窗口：一个跑反代，一个跑酒馆",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        // ── ④ 连接客户端（默认收起）──
+        // ── ③ 连接客户端（默认收起）──
         UsageCollapsibleCard(title = "连接客户端（酒馆）") {
             ConnectClientContent(uiState)
         }
 
-        // ── ⑥ 常见问题（默认收起）──
+        // ── ④ 常见问题（默认收起）──
         UsageCollapsibleCard(title = "常见问题") {
             FaqItem(
                 q = "一键部署后在哪里看进度？",
@@ -142,11 +113,11 @@ fun UsageScreen(
             )
             FaqItem(
                 q = "导入 Cookie 失败？",
-                a = "先确认 VPN 和反代服务都已启动；再用 Cookie-Editor 重新导出完整 JSON（要包含 __Secure-1PSID 等）。"
+                a = "请确认 VPN 和反代服务均已启动，再前往「导入」页重新登录 AI Studio，或使用已有 Cookie JSON 手动导入。"
             )
             FaqItem(
                 q = "客户端报 403 / 429？",
-                a = "403 多为 Cookie 过期或节点风控，请重新导出导入 Cookie；429 为账号限流或今日额度用尽，请等待冷却自动结束（切勿频繁强行重试以免触发风控），或到「账号」页切换/导入备用小号，每天下午 4 点（美西 00:00 PST）会重置每日配额。"
+                a = "403 多为 Cookie 过期或节点风控，请前往「导入」页重新登录 AI Studio 或导入 Cookie；429 为账号限流或今日额度用尽，请等待冷却自动结束（切勿频繁强行重试以免触发风控），或到「账号」页切换/导入备用小号，每天下午 4 点（美西 00:00 PST）会重置每日配额。"
             )
             FaqItem(
                 q = "部署完成后，本 App 需要一直挂在后台吗？",
@@ -196,10 +167,10 @@ private fun ConnectClientContent(uiState: MainUiState) {
 
     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
 
-    // ①-④ 与悬浮窗教程第 7/7 步保持一致；插头用 emoji，圆形向下箭头用 drawable
+    // 连接酒馆步骤；插头用 emoji，圆形向下箭头用 drawable
     val arrowSize = with(LocalDensity.current) { 14.dp.toSp() }
     val hint = buildAnnotatedString {
-        append("① 点击上方蓝色地址直接复制，拉新窗口启动酒馆\n")
+        append("① 点击上方蓝色地址直接复制，并启动酒馆\n")
         append("② 进入酒馆后，点击 🔌\n")
         append("③ API 选择聊天补全 / Chat Completion → 聊天补全来源选择 Google AI Studio → 点击反向代理右边的 ")
         appendInlineContent("down", "[向下箭头]")

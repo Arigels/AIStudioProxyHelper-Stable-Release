@@ -1,15 +1,9 @@
 package com.aistudio.proxyhelper.ui
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,29 +16,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
@@ -54,43 +39,33 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.runtime.collectAsState
-import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.AccountSummary
-import com.aistudio.proxyhelper.data.CookiePreflight
-import com.aistudio.proxyhelper.data.EnvironmentStatus
 import com.aistudio.proxyhelper.data.ErrorCodeRules
+import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.overlay.OverlayState
-import com.aistudio.proxyhelper.termux.TermuxBridge
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -116,7 +91,6 @@ private val FALLBACK_DISPLAY_MODELS = listOf(
 @Composable
 fun AccountsScreen(
     uiState: MainUiState,
-    onImportCookies: (rawCookies: String, probeMulti: Boolean, namePrefix: String?) -> Unit,
     onRefreshQuota: () -> Unit,
     onOpenConsole: () -> Unit,
     onActivateAccount: (String) -> Unit,
@@ -126,70 +100,10 @@ fun AccountsScreen(
     onDetectAccount: (String) -> Unit,
     onForceNextAccount: () -> Unit,
     onDeleteAccount: (String) -> Unit,
-    onShowMessage: (String) -> Unit,
-    /** 悬浮窗第 5 步请求「打开账号页并在前台读一次剪贴板」；每 +1 触发一次 */
-    autoPasteSignal: Int = 0,
-    onAutoPasteHandled: () -> Unit = {}
+    onGoToImport: () -> Unit
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var cookieText by rememberSaveable { mutableStateOf("") }
-    var showPasteLimitTips by rememberSaveable { mutableStateOf(false) }
     var pendingDeleteAccount by remember { mutableStateOf<AccountSummary?>(null) }
-    // App 在前台读剪贴板比悬浮窗后台读可靠：悬浮窗第 5 步会带这个信号跳进来
-    LaunchedEffect(autoPasteSignal) {
-        if (autoPasteSignal <= 0) return@LaunchedEffect
-        val clip = TermuxBridge.readFromClipboard(context)
-        if (clip.isBlank()) {
-            onShowMessage("剪贴板是空的。请在浏览器里用 Cookie-Editor 点 Export → Export as JSON 后再回来")
-        } else {
-            cookieText = clip
-            val preflight = CookiePreflight.inspect(clip)
-            onShowMessage(
-                if (preflight.ok) {
-                    "已从剪贴板读取（${clip.length} 字符，${preflight.cookieCount} 条 Cookie），点下方按钮导入"
-                } else {
-                    preflight.errorChecklist?.lineSequence()?.firstOrNull()
-                        ?: "这份内容不像 AI Studio 登录 Cookie"
-                }
-            )
-        }
-        onAutoPasteHandled()
-    }
-
     val policy = uiState.service.quotaPolicy ?: remember { QuotaPolicyResolver.builtInDefaultPolicy() }
-    val hasAccounts = uiState.service.accounts.isNotEmpty()
-    var guideExpanded by rememberSaveable(hasAccounts) { mutableStateOf(false) }
-
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val maxBytes = 2 * 1024 * 1024
-                        val bytes = stream.readNBytes(maxBytes + 1)
-                        if (bytes.size > maxBytes) {
-                            error("文件超过 2MB，请确认选择的是 Cookie JSON 文件")
-                        }
-                        String(bytes, Charsets.UTF_8)
-                    } ?: error("无法打开所选文件")
-                }
-            }
-            result.onSuccess { text ->
-                if (text.isBlank()) {
-                    onShowMessage("选中的文件是空的")
-                } else {
-                    cookieText = text
-                    onShowMessage("已从文件读取（${text.length} 字符），点下方按钮即可导入")
-                }
-            }.onFailure { e ->
-                onShowMessage("读取文件失败：${e.message ?: "未知错误"}")
-            }
-        }
-    }
 
     Column(
         modifier = Modifier
@@ -215,7 +129,8 @@ fun AccountsScreen(
             onRefreshQuota = onRefreshQuota,
             onForceNextAccount = onForceNextAccount,
             onOpenConsole = onOpenConsole,
-            onToggleAllAccounts = onToggleAllAccounts
+            onToggleAllAccounts = onToggleAllAccounts,
+            onGoToImport = onGoToImport
         )
 
         // ── 2. 已导入账号：可用模型与今日实时配额明细 ──
@@ -225,7 +140,8 @@ fun AccountsScreen(
             onActivateAccount = onActivateAccount,
             onToggleAccount = onToggleAccount,
             onDetectAccount = onDetectAccount,
-            onRequestDeleteAccount = { pendingDeleteAccount = it }
+            onRequestDeleteAccount = { pendingDeleteAccount = it },
+            onGoToImport = onGoToImport
         )
 
         // ── 3. 每日额度对照表（与 AI Studio Proxy 管理平台同步）──
@@ -233,215 +149,6 @@ fun AccountsScreen(
             uiState = uiState,
             policy = policy
         )
-
-        // ── 4. 获取 Cookie 教程（先教怎么拿到 Cookie，再让用户粘贴导入）──
-        CookieGuideCard(
-            env = uiState.environment,
-            expanded = guideExpanded,
-            onToggleExpand = { guideExpanded = !guideExpanded },
-            onShowMessage = onShowMessage
-        )
-
-        // ── 5. 粘贴 Cookie 导入 ──
-        ElevatedCard(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "粘贴 Cookie 导入",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            val clip = TermuxBridge.readFromClipboard(context)
-                            if (clip.isBlank()) {
-                                onShowMessage("剪贴板是空的，请先用 Cookie-Editor 导出为 JSON")
-                            } else {
-                                cookieText = clip
-                                onShowMessage("已从系统剪贴板读取（${clip.length} 字符）")
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.ContentPaste,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("粘贴剪贴板", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            filePickerLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.FolderOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("从文件导入", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showPasteLimitTips = !showPasteLimitTips },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "手机输入法粘贴有字数上限/被截断？点此看解决办法",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = if (showPasteLimitTips) {
-                                    Icons.Filled.ExpandLess
-                                } else {
-                                    Icons.Filled.ExpandMore
-                                },
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        AnimatedVisibility(visible = showPasteLimitTips) {
-                            Column(
-                                modifier = Modifier.padding(top = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "1. 优先点上面的「粘贴剪贴板」按钮：不要点进输入框用输入法键盘工具栏粘贴（很多手机输入法剪贴板条限 1000~5000 字），该按钮直接调用系统剪贴板，不受输入法字数限制。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "2. 改用「从文件导入」：如果系统剪贴板本身也截断（或从电脑导出），可把 JSON 存成 .json / .txt 文件后点上面「从文件导入」直接读取，彻底无字数限制。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "3. 若在网页后台粘贴：长按输入框空白处选系统原生「粘贴」，不要点输入法键盘上的剪贴板历史。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = "4. 减少单次 Cookie 体积：用浏览器无痕窗口或只登录需要用的 Google 账号再 Export as JSON；也可分批登录不同账号多次导入（会自动累加，不会覆盖）。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = cookieText,
-                    onValueChange = { cookieText = it },
-                    label = { Text("Cookie 内容（Cookie-Editor 导出的 JSON）") },
-                    placeholder = { Text("在这里粘贴...") },
-                    minLines = 4,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (!uiState.service.online) {
-                    Text(
-                        text = "注意：服务还没启动。请先到「反代」页启动服务，再来导入。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-
-                Button(
-                    onClick = { onImportCookies(cookieText, true, null) },
-                    enabled = !uiState.importingCookie && cookieText.isNotBlank(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    if (uiState.importingCookie) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("正在识别账号...")
-                    } else {
-                        Icon(
-                            Icons.Filled.VpnKey,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导入并自动识别所有账号", fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                uiState.lastImportResult?.let { res ->
-                    Surface(
-                        color = if (res.success) {
-                            Color(0xFFDCFCE7)
-                        } else {
-                            MaterialTheme.colorScheme.errorContainer
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Icon(
-                                imageVector = if (res.success) {
-                                    Icons.Filled.CheckCircle
-                                } else {
-                                    Icons.Filled.ErrorOutline
-                                },
-                                contentDescription = null,
-                                tint = if (res.success) Color(0xFF15803D) else MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = res.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (res.success) Color(0xFF14532D) else MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
-        }
 
         Spacer(modifier = Modifier.height(8.dp))
     }
@@ -481,7 +188,8 @@ private fun QuotaDetectionOverviewCard(
     onRefreshQuota: () -> Unit,
     onForceNextAccount: () -> Unit,
     onOpenConsole: () -> Unit,
-    onToggleAllAccounts: (Boolean) -> Unit
+    onToggleAllAccounts: (Boolean) -> Unit,
+    onGoToImport: () -> Unit
 ) {
     val service = uiState.service
     val accounts = service.accounts
@@ -700,6 +408,15 @@ private fun QuotaDetectionOverviewCard(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("管理台网页", maxLines = 1)
                     }
+                    if (accounts.isEmpty()) {
+                        FilledTonalButton(
+                            onClick = onGoToImport,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("前往导入页", maxLines = 1)
+                        }
+                    }
                 }
             } else {
                 Surface(
@@ -791,7 +508,8 @@ private fun AccountsQuotaSectionCard(
     onActivateAccount: (String) -> Unit,
     onToggleAccount: (String, Boolean?) -> Unit,
     onDetectAccount: (String) -> Unit,
-    onRequestDeleteAccount: (AccountSummary) -> Unit
+    onRequestDeleteAccount: (AccountSummary) -> Unit,
+    onGoToImport: () -> Unit
 ) {
     val accounts = uiState.service.accounts
     var statusFilter by rememberSaveable { mutableStateOf("all") }
@@ -881,6 +599,16 @@ private fun AccountsQuotaSectionCard(
                     }
                 }
 
+                if (accounts.isEmpty()) {
+                    FilledTonalButton(
+                        onClick = onGoToImport,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("前往导入页")
+                    }
+                }
+
                 filteredAccounts.forEachIndexed { idx, acc ->
                     val isActive = acc.id == uiState.service.activeAccountId
                     val expanded = expandedStateMap[acc.id] ?: isActive
@@ -895,7 +623,8 @@ private fun AccountsQuotaSectionCard(
                         onActivate = { onActivateAccount(acc.id) },
                         onToggleEnabled = { onToggleAccount(acc.id, !acc.enabled) },
                         onDetect = { onDetectAccount(acc.id) },
-                        onDelete = { onRequestDeleteAccount(acc) }
+                        onDelete = { onRequestDeleteAccount(acc) },
+                        onGoToImport = onGoToImport
                     )
                     if (idx < filteredAccounts.lastIndex) {
                         Spacer(modifier = Modifier.height(2.dp))
@@ -919,7 +648,8 @@ private fun AccountQuotaItemCard(
     onActivate: () -> Unit,
     onToggleEnabled: () -> Unit,
     onDetect: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onGoToImport: () -> Unit
 ) {
     val accountMarks by OverlayState.accountErrorMarks.collectAsState()
     val serverMark =
@@ -1036,16 +766,17 @@ private fun AccountQuotaItemCard(
                             )
                         }
                     }
-                    // 非就绪态补一行「为什么不可用、下一步做什么」；只做表述，判定逻辑不变
+                    val needReimport = acc.enabled &&
+                        (acc.sessionExpired || serverMark?.kind == ErrorKind.COOKIE || serverMark?.kind == ErrorKind.RISK)
                     val statusHint = when {
                         !acc.enabled -> "该账号已手动停用，不参与轮询；需要时打开右侧开关。"
-                        acc.sessionExpired -> "Cookie 已失效，需要重新导入该账号的 Cookie 后才能使用。"
+                        acc.sessionExpired -> "Cookie 已失效，请前往「导入」页重新登录 AI Studio 或导入 Cookie。"
                         serverMark?.kind == ErrorKind.REGION ->
                             "该账号所在地区不支持此服务，需要更换支持地区的账号或更换网络节点。"
                         serverMark?.kind == ErrorKind.RISK ->
-                            "Google 要求该账号完成本人验证，在浏览器完成验证后重新导出并导入 Cookie。"
+                            "Google 要求该账号完成本人验证，请前往「导入」页重新登录完成验证。"
                         serverMark?.kind == ErrorKind.COOKIE ->
-                            "Cookie 已过期或被撤销，需要重新导出并导入该账号的 Cookie。"
+                            "Cookie 已过期或被撤销，请前往「导入」页重新登录 AI Studio 或导入 Cookie。"
                         isActive -> null
                         acc.cooldownRemainingSec > 0 -> "已触发 429（请求过于频繁或额度耗尽，被限流），倒计时结束后自动恢复。"
                         !acc.isAvailable -> "已触发 429（该模型在当前账号上达到频率或额度上限），服务会自动切换到其它账号。"
@@ -1058,6 +789,16 @@ private fun AccountQuotaItemCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    if (needReimport) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        FilledTonalButton(
+                            onClick = onGoToImport,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("前往导入页", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
@@ -1704,521 +1445,6 @@ private fun DailyQuotaTableCard(
             }
                 }
             }
-        }
-    }
-}
-
-private data class DetectedBrowser(
-    val label: String,
-    val packageName: String,
-    val addonUrl: String
-)
-
-private fun resolveTargetBrowser(
-    env: EnvironmentStatus,
-    preferFirefox: Boolean
-): DetectedBrowser? {
-    val edgePkg = env.edgePackage
-    val firefoxPkg = env.firefoxPackage ?: TermuxBridge.PACKAGE_FIREFOX.takeIf { env.firefoxInstalled }
-    val edge = edgePkg?.let {
-        DetectedBrowser("Edge", it, TermuxBridge.URL_COOKIE_EDITOR_EDGE)
-    }
-    val firefox = firefoxPkg?.let {
-        DetectedBrowser("火狐", it, TermuxBridge.URL_COOKIE_EDITOR_FIREFOX_ANDROID)
-    }
-    return when {
-        edge != null && firefox != null -> if (preferFirefox) firefox else edge
-        edge != null -> edge
-        firefox != null -> firefox
-        else -> null
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CookieGuideCard(
-    env: EnvironmentStatus,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
-    onShowMessage: (String) -> Unit
-) {
-    val context = LocalContext.current
-    val hasEdge = env.edgePackage != null
-    val firefoxPkg = env.firefoxPackage ?: TermuxBridge.PACKAGE_FIREFOX.takeIf { env.firefoxInstalled }
-    val hasFirefox = firefoxPkg != null
-    var preferFirefox by rememberSaveable { mutableStateOf(false) }
-    val targetBrowser = resolveTargetBrowser(env, preferFirefox)
-    // 按实际检测到的浏览器给具体点击路径，未检测到时给通用兜底
-    val browserMenuPath = when (targetBrowser?.label) {
-        "Edge" -> "点浏览器底部的 ☰ → 菜单里选「扩展」→ 在扩展列表里点 Cookie-Editor"
-        "火狐" -> "点浏览器右上角的 ⋮ → 选「扩展」→ 在扩展列表里点 Cookie-Editor"
-        else -> "在浏览器里打开「扩展」菜单再点 Cookie-Editor（Edge：底部 ☰ →「扩展」；火狐：右上角 ⋮ →「扩展」）"
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-        ),
-        shape = RoundedCornerShape(14.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onToggleExpand() },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "获取 Cookie 教程（约 3 分钟）",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = null
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Surface(
-                        color = Color(0xFFFFF4D6),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "⚠️ 手机网络必须能打开 Google（VPN 正常），否则登录和 Cookie 都会失败。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF8A6D00),
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                    Text(
-                        text = "⚠️ 手机版 Chrome 不支持浏览器扩展；Microsoft Edge 与火狐都支持，本教程会自动识别你安装的浏览器。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    Text(
-                        text = "教程步骤点乱了（比如误点「打开 App」跳到了粘贴那步）？点这里从头再来",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.clickable {
-                            context.getSharedPreferences("aistudio_tutorial", 0)
-                                .edit()
-                                .putInt("cookie_max_stage", 0)
-                                .putInt("guide_stage_max", 0)
-                                .putBoolean("guide_ext_installed", false)
-                                .putBoolean("guide_migrated", true)
-                                // 已按证据迁移过，重置时直接标记 schema，避免又被旧值搬回去
-                                .putInt("guide_schema", 2)
-                                .putBoolean("cookie_done", false)
-                                .putBoolean("paste_step_confirmed", false)
-                                .putBoolean("login_step_done", false)
-                                // 不重置 tavern_done / tavern_address_tip_done：教程结束后不再重新拉人走一遍
-                                // 掉线统计一并清零，免得重置完立刻弹「频繁掉线」
-                                .remove("drop_window_start")
-                                .remove("drop_count")
-                                .remove("offline_window_start")
-                                .remove("offline_total_ms")
-                                .remove("drop_tip_shown_at")
-                                .remove("drop_tip_ack_at")
-                                .apply()
-                            onShowMessage("已重置教程：悬浮窗会从第一步重新带你走")
-                        }
-                    )
-
-                    // 步骤 1
-                    GuideStep(number = 1, title = "安装支持扩展的浏览器（Edge / 火狐）") {
-                        if (env.edgeInstalled) {
-                            Text(
-                                text = "✅ 已检测到 Microsoft Edge，可以直接使用。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF15803D),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    val pkg = env.edgePackage ?: TermuxBridge.PACKAGE_EDGE
-                                    if (!TermuxBridge.launchPackage(context, pkg)) {
-                                        onShowMessage("未能打开 Edge，请手动从桌面启动")
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("打开 Edge") }
-                        } else {
-                            Text(
-                                text = "推荐 Microsoft Edge（安卓版支持扩展，官网可直连下载）。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = { TermuxBridge.openUrl(context, TermuxBridge.URL_EDGE_ANDROID) },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("下载 Edge（官网）")
-                            }
-                        }
-
-                        if (hasFirefox && firefoxPkg != null) {
-                            Text(
-                                text = "✅ 已检测到火狐浏览器，也可以使用。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF15803D),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    if (!TermuxBridge.launchPackage(context, firefoxPkg)) {
-                                        onShowMessage("未能打开火狐，请手动从桌面启动")
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("打开火狐") }
-                        } else {
-                            Text(
-                                text = "备选：火狐浏览器（Firefox）国际版，官网可直接下载 APK。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        TermuxBridge.openUrl(context, TermuxBridge.URL_FIREFOX_ANDROID)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text("下载火狐（官网）", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        TermuxBridge.openUrl(context, TermuxBridge.URL_FIREFOX_ARCHIVE)
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text("备用下载地址", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-
-                        Text(
-                            text = if (env.lemurInstalled) {
-                                "✅ 已检测到狐猴浏览器（Lemur），也可以用它装扩展。"
-                            } else {
-                                "备选：狐猴浏览器（Lemur）—— 在国内应用商店搜索「狐猴浏览器」即可安装，自带扩展商店。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (env.lemurInstalled) Color(0xFF15803D) else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    // 步骤 2
-                    GuideStep(number = 2, title = "安装 Cookie-Editor 扩展") {
-                        if (hasEdge && hasFirefox) {
-                            Text(
-                                text = "同时检测到 Edge 和火狐，可点选要使用的浏览器：",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                FilterChip(
-                                    selected = !preferFirefox,
-                                    onClick = { preferFirefox = false },
-                                    label = { Text("使用 Edge", maxLines = 1) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                                FilterChip(
-                                    selected = preferFirefox,
-                                    onClick = { preferFirefox = true },
-                                    label = { Text("使用火狐", maxLines = 1) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        if (targetBrowser != null) {
-                            Text(
-                                text = "已自动识别到你安装了 ${targetBrowser.label}，可直接打开或复制对应扩展链接。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = {
-                                    val ok = TermuxBridge.openUrlInPackage(
-                                        context,
-                                        targetBrowser.addonUrl,
-                                        targetBrowser.packageName
-                                    )
-                                    if (!ok) {
-                                        onShowMessage("未能用 ${targetBrowser.label} 打开，请用下方按钮复制链接后手动粘贴")
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "在 ${targetBrowser.label} 打开扩展页",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    TermuxBridge.copyToClipboard(
-                                        context,
-                                        "Cookie-Editor ${targetBrowser.label}扩展链接",
-                                        targetBrowser.addonUrl
-                                    )
-                                    onShowMessage("${targetBrowser.label} Cookie-Editor 扩展链接已复制，去${targetBrowser.label}地址栏粘贴打开")
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "复制${targetBrowser.label} CE 扩展链接",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else {
-                            Text(
-                                text = "还没检测到 Edge 或火狐：请先完成第 1 步，或直接复制对应浏览器的扩展链接到地址栏粘贴打开。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
-                                    onClick = {
-                                        TermuxBridge.copyToClipboard(
-                                            context,
-                                            "Cookie-Editor Edge 链接",
-                                            TermuxBridge.URL_COOKIE_EDITOR_EDGE
-                                        )
-                                        onShowMessage("Edge 扩展链接已复制，去 Edge 地址栏粘贴打开")
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("复制 Edge CE 扩展链接", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        TermuxBridge.copyToClipboard(
-                                            context,
-                                            "Cookie-Editor 火狐链接",
-                                            TermuxBridge.URL_COOKIE_EDITOR
-                                        )
-                                        onShowMessage("火狐扩展链接已复制，去火狐地址栏粘贴打开")
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("复制火狐 CE 扩展链接", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            Text(
-                                text = "提示：Edge 用 Edge 扩展链接，火狐用 Firefox 扩展链接，两个不通用。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // 步骤 3
-                    GuideStep(number = 3, title = "登录 Google AI Studio") {
-                        Text(
-                            text = "页面加载后先点 Start / Get started / 开始使用（以页面实际按钮为准）进入登录；登录Google账号后，切换到Playground页面。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (targetBrowser != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    val ok = TermuxBridge.openUrlInPackage(
-                                        context,
-                                        TermuxBridge.URL_AISTUDIO,
-                                        targetBrowser.packageName
-                                    )
-                                    if (!ok) {
-                                        onShowMessage("未能用 ${targetBrowser.label} 打开，请用下方「复制链接」手动粘贴")
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "在 ${targetBrowser.label} 打开 AI Studio",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = {
-                                    val ok = TermuxBridge.openUrl(context, TermuxBridge.URL_AISTUDIO)
-                                    if (!ok) {
-                                        onShowMessage("未能打开浏览器，请用下方「复制链接」手动粘贴")
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Filled.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("打开 AI Studio", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                TermuxBridge.copyToClipboard(
-                                    context,
-                                    "AI Studio 链接",
-                                    TermuxBridge.URL_AISTUDIO
-                                )
-                                onShowMessage("AI Studio 链接已复制（注意：这会覆盖剪贴板里已导出的 Cookie）")
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("复制 AI Studio 链接（会覆盖剪贴板）", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-
-                    // 步骤 4
-                    GuideStep(number = 4, title = "打开 Cookie-Editor 并导出 JSON") {
-                        val cookieExportPath = if (targetBrowser?.label == "火狐") {
-                            "点右下角图标 → 选 JSON → 复制 Cookie"
-                        } else {
-                            "滑到最右边 → 点右下角图标 → 选 JSON → 复制 Cookie"
-                        }
-                        Text(
-                            text = "1. 保持浏览器停留在已登录的 aistudio.google.com 页面。\n" +
-                                "2. 打开 Cookie-Editor：$browserMenuPath。\n" +
-                                "3. $cookieExportPath",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "打不开或面板空白：先确认当前页确实是 aistudio.google.com（不是别的标签页），下拉刷新后再点一次扩展图标；仍不行就重启浏览器再试。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Text(
-                                    text = "▸ 若拥有多个账号",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = "在 AI Studio 页面左上角点「☰」打开侧边栏 → 拉到最下方点头像 → 点「切换账号」→ 登录其他账号。登录多个账号后，Cookie-Editor 可以一次抓取全部账号的 Cookie，不用一个个导出",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    // 步骤 5
-                    GuideStep(number = 5, title = "回到本 App 导入（支持剪贴板 / 文件）") {
-                        Text(
-                            text = "首选：点下面「粘贴剪贴板」按钮。它直接读系统剪贴板，绕过输入法剪贴板条的字数上限（多数手机输入法只允许粘 1000~5000 字），也不用点进输入框。\n" +
-                                "其次：点「从文件导入」，把 Cookie-Editor 导出的 JSON 存成文件再选，完全没有字数限制。\n" +
-                                "最后：如果一定要手动粘，长按输入框空白处用系统原生「粘贴」，不要用输入法键盘上的剪贴板历史。\n" +
-                                "说明：输入法的剪贴板上限 App 无法读取或检测，所以这里直接用上面两个办法绕开。导入后会自动识别所有子账号。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Surface(
-                        color = Color(0xFFE8F5E9),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "✅ 以上步骤全部完成后，Edge / 火狐浏览器和 Cookie-Editor 就可以按需卸载了——" +
-                                "Cookie 已经保存在反代服务里，卸载浏览器不影响反代使用。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF1B5E20),
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GuideStep(
-    number: Int,
-    title: String,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Top
-    ) {
-        Box(
-            modifier = Modifier
-                .size(22.dp)
-                .background(
-                    color = MaterialTheme.colorScheme.primary,
-                    shape = CircleShape
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = number.toString(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onPrimary,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            content()
         }
     }
 }

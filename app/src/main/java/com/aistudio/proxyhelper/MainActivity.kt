@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.VpnKey
@@ -84,6 +85,7 @@ import com.aistudio.proxyhelper.termux.TermuxBridge
 import com.aistudio.proxyhelper.ui.AccountsScreen
 import com.aistudio.proxyhelper.ui.AgentScreen
 import com.aistudio.proxyhelper.ui.DisclaimerDialog
+import com.aistudio.proxyhelper.ui.ImportScreen
 import com.aistudio.proxyhelper.ui.MainViewModel
 import com.aistudio.proxyhelper.ui.PermissionWizardDialog
 import com.aistudio.proxyhelper.ui.SetupScreen
@@ -98,9 +100,6 @@ class MainActivity : ComponentActivity() {
     }
     private var deployRequested by mutableStateOf(false)
     private var requestedTab by mutableStateOf<Int?>(null)
-
-    /** 悬浮窗请求「打开账号页并读取剪贴板」的次数；每 +1 触发一次，读完由界面回调清零 */
-    private var accountsPasteRequest by mutableStateOf(0)
 
     /** 上一次按下返回键的时刻（单调计时），用于判断两秒内是否连按 */
     private var lastBackPressedAt = 0L
@@ -129,9 +128,7 @@ class MainActivity : ComponentActivity() {
                     requestedTab = requestedTab,
                     onTabHandled = { requestedTab = null },
                     deployRequested = deployRequested,
-                    onDeployHandled = { deployRequested = false },
-                    accountsPasteRequest = accountsPasteRequest,
-                    onAccountsPasteHandled = { accountsPasteRequest = 0 }
+                    onDeployHandled = { deployRequested = false }
                 )
             }
         }
@@ -157,19 +154,14 @@ class MainActivity : ComponentActivity() {
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
         val tab = intent.getIntExtra(EXTRA_TAB, -1)
-        if (tab in 0..2) {
+        if (tab in 0..3) {
             requestedTab = tab
             intent.removeExtra(EXTRA_TAB)
-        }
-        if (intent.getBooleanExtra(EXTRA_ACCOUNTS_PASTE, false)) {
-            intent.removeExtra(EXTRA_ACCOUNTS_PASTE)
-            requestedTab = 1
-            accountsPasteRequest += 1
         }
         if (intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested) {
             OverlayState.deployRequested = false
             intent.removeExtra(EXTRA_DEPLOY_NOW)
-            requestedTab = 0
+            requestedTab = TAB_SETUP
             deployRequested = true
         }
         if (intent.getBooleanExtra(EXTRA_START_SERVICE, false)) {
@@ -182,16 +174,19 @@ class MainActivity : ComponentActivity() {
         /** 返回键双击退出的判定窗口：2 秒内再按一次才退出 */
         private const val BACK_PRESS_EXIT_WINDOW_MS = 2000L
 
+        const val TAB_SETUP = 0
+        const val TAB_ACCOUNTS = 1
+        const val TAB_USAGE = 2
+        const val TAB_IMPORT = 3
+
         const val EXTRA_TAB = "extra_tab"
         const val EXTRA_DEPLOY_NOW = "extra_deploy_now"
         const val EXTRA_START_SERVICE = "extra_start_service"
-
-        /** 悬浮窗第 5 步：打开账号页并在前台读一次剪贴板 */
-        const val EXTRA_ACCOUNTS_PASTE = "extra_accounts_paste"
     }
 }
 
 private data class NavTab(
+    val routeId: Int,
     val title: String,
     val icon: ImageVector
 )
@@ -203,19 +198,18 @@ fun AIStudioProxyApp(
     requestedTab: Int? = null,
     onTabHandled: () -> Unit = {},
     deployRequested: Boolean = false,
-    onDeployHandled: () -> Unit = {},
-    accountsPasteRequest: Int = 0,
-    onAccountsPasteHandled: () -> Unit = {}
+    onDeployHandled: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    // 教程完成 = Termux 双开「下一步」+ 复制地址卡片「完成」都点过
-    val tutorialDone = remember {
+    val prefs = remember { SettingsRepository(context) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(MainActivity.TAB_SETUP) }
+    val tutorialDone = remember(uiState.service.accounts.size, prefs.hasImportedAccount) {
         val guidePrefs = context.getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
-        guidePrefs.getBoolean("tavern_done", false) &&
-            guidePrefs.getBoolean("tavern_address_tip_done", false)
+        prefs.hasImportedAccount ||
+            uiState.service.accounts.isNotEmpty() ||
+            guidePrefs.getBoolean("cookie_done", false)
     }
     var initialRouteDone by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(requestedTab) {
@@ -225,10 +219,15 @@ fun AIStudioProxyApp(
             onTabHandled()
         }
     }
+    LaunchedEffect(uiState.navigateToAccountsSeq) {
+        if (uiState.navigateToAccountsSeq > 0L) {
+            selectedTab = MainActivity.TAB_ACCOUNTS
+        }
+    }
     // 首次启动默认落在「反代」页；悬浮窗带 requestedTab 时优先（requestedTab 的 LaunchedEffect 已经把 initialRouteDone 置 true）。
     LaunchedEffect(uiState.statusLoaded, requestedTab) {
         if (uiState.statusLoaded && !initialRouteDone && requestedTab == null) {
-            selectedTab = 0
+            selectedTab = MainActivity.TAB_SETUP
             initialRouteDone = true
         }
     }
@@ -241,9 +240,10 @@ fun AIStudioProxyApp(
 
     val tabs = remember {
         listOf(
-            NavTab("反代", Icons.Filled.RocketLaunch),
-            NavTab("账号", Icons.Filled.VpnKey),
-            NavTab("解疑", Icons.Filled.MenuBook)
+            NavTab(MainActivity.TAB_SETUP, "反代", Icons.Filled.RocketLaunch),
+            NavTab(MainActivity.TAB_ACCOUNTS, "账号", Icons.Filled.VpnKey),
+            NavTab(MainActivity.TAB_IMPORT, "导入", Icons.Filled.Login),
+            NavTab(MainActivity.TAB_USAGE, "解疑", Icons.Filled.MenuBook)
         )
     }
 
@@ -275,7 +275,6 @@ fun AIStudioProxyApp(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    val prefs = remember { SettingsRepository(context) }
     var showDisclaimer by remember { mutableStateOf(!prefs.disclaimerAccepted) }
     var showWizard by remember {
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)
@@ -517,10 +516,10 @@ fun AIStudioProxyApp(
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
             NavigationBar {
-                tabs.forEachIndexed { index, tab ->
+                tabs.forEach { tab ->
                     NavigationBarItem(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
+                        selected = selectedTab == tab.routeId,
+                        onClick = { selectedTab = tab.routeId },
                         icon = { Icon(tab.icon, contentDescription = tab.title) },
                         label = { Text(tab.title) }
                     )
@@ -535,7 +534,7 @@ fun AIStudioProxyApp(
         ) {
             saveableStateHolder.SaveableStateProvider(key = selectedTab) {
                 when (selectedTab) {
-                    0 -> SetupScreen(
+                    MainActivity.TAB_SETUP -> SetupScreen(
                         uiState = uiState,
                         tutorialDone = tutorialDone,
                         onRequestTermuxPermission = requestTermuxPermission,
@@ -550,11 +549,12 @@ fun AIStudioProxyApp(
                         onOpenConsole = {
                             TermuxBridge.openUrl(context, uiState.settings.localBaseUrl)
                         },
-                        onGoToAccounts = { selectedTab = 1 },
-                        onGoToClients = { selectedTab = 2 },
-                        onOpenGuide = { selectedTab = 2 },
+                        onGoToAccounts = { selectedTab = MainActivity.TAB_ACCOUNTS },
+                        onGoToImport = { selectedTab = MainActivity.TAB_IMPORT },
+                        onGoToClients = { selectedTab = MainActivity.TAB_USAGE },
+                        onOpenGuide = { selectedTab = MainActivity.TAB_USAGE },
                         onAiAssist = {
-                            selectedTab = 2
+                            selectedTab = MainActivity.TAB_USAGE
                             viewModel.showMessage("已切到「解疑」页，向下滑到底部即可使用 AI 助手")
                         },
                         onRestartService = {
@@ -565,9 +565,8 @@ fun AIStudioProxyApp(
                         onDeleteApiKey = viewModel::deleteApiKey
                     )
 
-                    1 -> AccountsScreen(
+                    MainActivity.TAB_ACCOUNTS -> AccountsScreen(
                         uiState = uiState,
-                        onImportCookies = viewModel::importCookies,
                         onRefreshQuota = { viewModel.refreshQuotaDetection(showToast = true) },
                         onOpenConsole = {
                             TermuxBridge.openUrl(context, uiState.settings.localBaseUrl)
@@ -578,12 +577,18 @@ fun AIStudioProxyApp(
                         onDetectAccount = viewModel::detectAccountEmailAndTier,
                         onForceNextAccount = viewModel::forceNextAccount,
                         onDeleteAccount = viewModel::deleteAccount,
-                        onShowMessage = viewModel::showMessage,
-                        autoPasteSignal = accountsPasteRequest,
-                        onAutoPasteHandled = onAccountsPasteHandled
+                        onGoToImport = { selectedTab = MainActivity.TAB_IMPORT }
                     )
 
-                    2 -> UsageScreen(
+                    MainActivity.TAB_IMPORT -> ImportScreen(
+                        uiState = uiState,
+                        onImportCookies = viewModel::importCookies,
+                        onBuiltInLoginResult = viewModel::onBuiltInLoginResult,
+                        onGoToAccounts = { selectedTab = MainActivity.TAB_ACCOUNTS },
+                        onShowMessage = viewModel::showMessage
+                    )
+
+                    MainActivity.TAB_USAGE -> UsageScreen(
                         uiState = uiState,
                         agentContent = {
                             AgentScreen(

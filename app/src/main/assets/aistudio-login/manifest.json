@@ -1,0 +1,29 @@
+{
+  "manifest_version": 2,
+  "name": "AI Studio Proxy Helper Login Bridge",
+  "version": "1.0.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "aistudio-login@proxyhelper.local"
+    }
+  },
+  "permissions": [
+    "cookies",
+    "webRequest",
+    "nativeMessaging",
+    "geckoViewAddons",
+    "https://*.google.com/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://aistudio.google.com/*"],
+      "js": ["page-ready.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
