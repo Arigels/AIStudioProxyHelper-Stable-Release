@@ -88,6 +88,7 @@ fun SetupScreen(
     onConfirmClient: () -> Unit,
     onRuntimeAction: (RuntimeAction) -> Unit,
     onRequestTermuxPermission: () -> Unit,
+    onRevokeTermuxPermission: () -> Unit,
     onOpenTermux: () -> Unit,
     onEndDeploy: () -> Unit,
     onContinueAfterWarning: () -> Unit,
@@ -182,7 +183,8 @@ fun SetupScreen(
             onDeploy = { triggerAction(TermuxAction.INSTALL_AND_START) },
             onStop = { triggerAction(TermuxAction.STOP_SERVICE) },
             onUpdate = { triggerAction(TermuxAction.UPDATE_AND_REBUILD) },
-            onConfigure = { onExecuteAction(TermuxAction.ENABLE_EXTERNAL_APPS) },
+            onRequestTermuxPermission = onRequestTermuxPermission,
+            onRevokeTermuxPermission = onRevokeTermuxPermission,
             onEndDeploy = onEndDeploy,
             onContinueAfterWarning = onContinueAfterWarning,
             onCopyText = onCopyText,
@@ -193,9 +195,7 @@ fun SetupScreen(
         PrerequisitesCard(
             uiState = uiState,
             onOpenOverlaySettings = onToggleOverlay,
-            onRequestPermission = onRequestTermuxPermission,
-            onOpenTermux = onOpenTermux,
-            onConfigure = { onExecuteAction(TermuxAction.ENABLE_EXTERNAL_APPS) }
+            onOpenTermux = onOpenTermux
         )
 
         // 5. 高级设置（默认折叠）
@@ -203,7 +203,6 @@ fun SetupScreen(
             uiState = uiState,
             onSaveSettings = onSaveSettings,
             onCopyActionCommand = onCopyActionCommand,
-            onRequestTermuxPermission = onRequestTermuxPermission,
             onOpenSecurityKeys = onOpenSecurityKeys,
             onDeleteApiKey = onDeleteApiKey,
             onCopyText = onCopyText
@@ -306,7 +305,8 @@ private fun PrimaryActionCard(
     onDeploy: () -> Unit,
     onStop: () -> Unit,
     onUpdate: () -> Unit,
-    onConfigure: () -> Unit,
+    onRequestTermuxPermission: () -> Unit,
+    onRevokeTermuxPermission: () -> Unit,
     onEndDeploy: () -> Unit,
     onContinueAfterWarning: () -> Unit,
     onCopyText: (String, String) -> Unit,
@@ -424,10 +424,20 @@ private fun PrimaryActionCard(
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
-                if (uiState.offerConfiguration && uiState.environment.termuxRunCommandGranted) {
-                    OutlinedButton(onClick = onConfigure) { Text("复制配置命令并打开 Termux") }
-                    Text("尚未确认 Termux 外部调用。需要补配时，请复制配置命令，在 Termux 粘贴并回车执行。返回反代助手后，点击「一键部署反代」。")
+            }
+            if (uiState.environment.termuxInstalled) {
+                val verified = uiState.environment.termuxRunCommandGranted &&
+                    uiState.termuxExternalCall == TermuxExternalCallState.READY
+                OutlinedButton(
+                    onClick = if (verified) onRevokeTermuxPermission else onRequestTermuxPermission,
+                    enabled = !uiState.checkingTermux && (verified || !uiState.deploying),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (verified) "取消授权" else "申请 Termux 调用")
                 }
+                if (verified) Text("Termux 外部调用已就绪。")
+            }
+            if (!service.online && (!deployed || uiState.deploying)) {
                 Text(uiState.deployMessage.ifBlank { "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。" })
                 if (uiState.dependencyCommand.isNotEmpty() && !uiState.deploying) {
                     TextButton(onClick = { onCopyText("第 1 条命令", "pkg update -y && pkg upgrade -y") }) { Text("复制第 1 条") }
@@ -474,17 +484,14 @@ private fun hintForError(err: String, verdict: NetworkVerdict?): String = when {
 private fun PrerequisitesCard(
     uiState: MainUiState,
     onOpenOverlaySettings: () -> Unit,
-    onRequestPermission: () -> Unit,
-    onOpenTermux: () -> Unit,
-    onConfigure: () -> Unit
+    onOpenTermux: () -> Unit
 ) {
     val env = uiState.environment
     val canDrawOverlay = uiState.canDrawOverlays
     val allDone = env.termuxInstalled &&
         env.termuxRunCommandGranted &&
         canDrawOverlay &&
-        uiState.deploySucceeded &&
-        !uiState.offerConfiguration
+        uiState.deploySucceeded
     if (allDone) return
 
     ElevatedCard(
@@ -516,17 +523,7 @@ private fun PrerequisitesCard(
                 Text(brand.overlayPath, style = MaterialTheme.typography.bodySmall)
                 OutlinedButton(onClick = onOpenOverlaySettings) { Text("去授权悬浮窗") }
             }
-            ChecklistRow(env.termuxRunCommandGranted, "授权 Termux 并启用外部调用", "允许反代助手向 Termux 发送部署和管理命令。")
-            if (!env.termuxRunCommandGranted && env.termuxInstalled) {
-                OutlinedButton(onClick = onRequestPermission) { Text("授权 Termux") }
-            }
-            if (uiState.offerConfiguration && env.termuxRunCommandGranted) {
-                OutlinedButton(onClick = onConfigure) { Text("复制配置命令并打开 Termux") }
-                Text(
-                    text = "尚未确认 Termux 外部调用。需要补配时，请复制配置命令，在 Termux 粘贴并回车执行。",
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
+            ChecklistRow(env.termuxRunCommandGranted, "授权 Termux", "允许反代助手向 Termux 发送部署和管理命令。")
             env.termuxVersionName?.let { Text("Termux $it", style = MaterialTheme.typography.bodySmall) }
             Text(if (env.termuxInstalled) "首次打开时，请等待 Termux 初始化完成，再返回反代助手。" else "下载完成后请手动安装。")
             OutlinedButton(onClick = onOpenTermux) { Text(if (env.termuxInstalled) "打开 Termux" else "下载 Termux") }
@@ -539,7 +536,6 @@ private fun AdvancedSettingsCard(
     uiState: MainUiState,
     onSaveSettings: (ProxySettings) -> Unit,
     onCopyActionCommand: (TermuxAction) -> Unit,
-    onRequestTermuxPermission: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit,
     onCopyText: (String, String) -> Unit
@@ -731,15 +727,6 @@ private fun AdvancedSettingsCard(
                         Text("设置安全密钥（管理密码 + API 密钥）", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                    if (!uiState.environment.termuxRunCommandGranted) {
-                        OutlinedButton(
-                            onClick = onRequestTermuxPermission,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("授权 Termux")
-                        }
-                    }
                     OutlinedButton(
                         onClick = { onCopyActionCommand(TermuxAction.INSTALL_AND_START) },
                         modifier = Modifier.fillMaxWidth(),

@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             AIStudioProxyTheme {
                 AIStudioProxyApp(
+                    activity = this@MainActivity,
                     viewModel = appViewModel,
                     requestedTab = requestedTab,
                     onTabHandled = { requestedTab = null },
@@ -193,7 +194,8 @@ private data class NavTab(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AIStudioProxyApp(
+private fun AIStudioProxyApp(
+    activity: MainActivity,
     viewModel: MainViewModel = viewModel(),
     requestedTab: Int? = null,
     onTabHandled: () -> Unit = {},
@@ -241,26 +243,37 @@ fun AIStudioProxyApp(
         )
     }
 
-    var permissionDenied by rememberSaveable { mutableStateOf(false) }
+    val permissionPrefs = remember(activity) { activity.getPreferences(Context.MODE_PRIVATE) }
     val permissionHint = "Termux 调用权限未授予，请在系统的反代助手应用权限中授权后返回。"
+    var awaitingTermuxPermissionSettings by rememberSaveable { mutableStateOf(false) }
     val termuxPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        viewModel.refreshEnvironment()
-        permissionDenied = !granted
-        if (!granted) Toast.makeText(context, permissionHint, Toast.LENGTH_LONG).show()
+    ) {
+        if (viewModel.refreshEnvironment().termuxRunCommandGranted) {
+            viewModel.checkTermuxExternalCall()
+        } else {
+            Toast.makeText(context, "Termux 调用权限未授予，可再次申请。", Toast.LENGTH_LONG).show()
+        }
     }
 
     val requestTermuxPermission: () -> Unit = {
-        if (!uiState.environment.termuxInstalled) {
-            Toast.makeText(context, "请先下载并安装 Termux。", Toast.LENGTH_LONG).show()
-        } else if (!uiState.environment.termuxRunCommandGranted && permissionDenied) {
-            if (!com.aistudio.proxyhelper.data.BrandGuide.openPermissionEditor(context)) {
-                Toast.makeText(context, permissionHint, Toast.LENGTH_LONG).show()
+        val environment = viewModel.refreshEnvironment()
+        when {
+            !environment.termuxInstalled ->
+                Toast.makeText(context, "请先下载并安装 Termux。", Toast.LENGTH_LONG).show()
+            environment.termuxRunCommandGranted -> viewModel.checkTermuxExternalCall()
+            !permissionPrefs.getBoolean("termux_permission_requested", false) ||
+                activity.shouldShowRequestPermissionRationale(TermuxBridge.PERMISSION_RUN_COMMAND) -> {
+                runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
+                    .onSuccess { permissionPrefs.edit().putBoolean("termux_permission_requested", true).apply() }
+                    .onFailure { viewModel.showMessage(permissionHint) }
             }
-        } else if (!uiState.environment.termuxRunCommandGranted) {
-            runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
-                .onFailure { viewModel.showMessage("Termux 调用权限未授予，请在系统的反代助手应用权限中授权后返回。") }
+            else -> {
+                awaitingTermuxPermissionSettings = true
+                if (!com.aistudio.proxyhelper.data.BrandGuide.openPermissionEditor(context)) {
+                    EnvironmentChecker.openAppDetails(context)
+                }
+            }
         }
     }
     val openOrDownloadTermux: () -> Unit = {
@@ -286,8 +299,7 @@ fun AIStudioProxyApp(
     LaunchedEffect(deployRequested, showWizard, showDisclaimer) {
         if (deployRequested && !showWizard && !showDisclaimer) {
             onDeployHandled()
-            viewModel.refreshEnvironment()
-            val env = viewModel.uiState.value.environment
+            val env = viewModel.refreshEnvironment()
             when {
                 !env.termuxInstalled -> TermuxBridge.downloadTermux(context)
                 !env.termuxRunCommandGranted -> requestTermuxPermission()
@@ -306,7 +318,11 @@ fun AIStudioProxyApp(
                         OverlayService.start(context)
                     }
                 }
-                viewModel.refreshEnvironment()
+                val environment = viewModel.refreshEnvironment()
+                if (awaitingTermuxPermissionSettings) {
+                    awaitingTermuxPermissionSettings = false
+                    if (environment.termuxRunCommandGranted) viewModel.checkTermuxExternalCall()
+                }
                 viewModel.refreshServiceStatus(silent = true)
             }
         }
@@ -320,6 +336,22 @@ fun AIStudioProxyApp(
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.consumeMessage()
+    }
+
+    if (uiState.showTermuxConfiguration) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissTermuxConfiguration,
+            title = { Text("Termux 外部调用") },
+            text = { Text("Termux 尚未开启外部调用。请复制配置命令，在 Termux 粘贴并回车执行，再返回反代助手。") },
+            confirmButton = {
+                TextButton(onClick = { viewModel.executeTermuxAction(TermuxAction.ENABLE_EXTERNAL_APPS) }) {
+                    Text("复制配置命令并打开 Termux")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissTermuxConfiguration) { Text("关闭") }
+            }
+        )
     }
 
     if (uiState.showVpnReminder) {
@@ -542,6 +574,10 @@ fun AIStudioProxyApp(
                         onConfirmClient = viewModel::confirmClientConnection,
                         onRuntimeAction = viewModel::performRuntimeAction,
                         onRequestTermuxPermission = requestTermuxPermission,
+                        onRevokeTermuxPermission = {
+                            Toast.makeText(context, "在系统应用权限中撤销 Termux 调用权限。", Toast.LENGTH_LONG).show()
+                            EnvironmentChecker.openAppDetails(context)
+                        },
                         onOpenTermux = openOrDownloadTermux,
                         onEndDeploy = viewModel::confirmDeployEnded,
                         onContinueAfterWarning = viewModel::continueAfterDependencyWarning,
