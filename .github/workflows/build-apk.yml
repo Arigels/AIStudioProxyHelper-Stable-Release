@@ -6,12 +6,20 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: 'Successful candidate run ID (leave blank to build a candidate)'
+        type: string
+      candidate_sha256:
+        description: 'Verified candidate APK SHA-256 (required for publishing)'
+        type: string
 
 jobs:
   build-apk:
+    if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -90,9 +98,47 @@ jobs:
       - name: Build Release APK
         run: gradle assembleRelease --stacktrace
 
-      - name: Verify APK Signing Certificate
+      - name: Verify APK Size, ABI and Signing Certificate
         run: |
-          keytool -printcert -jarfile app/build/outputs/apk/release/app-release.apk | grep -E "Owner:|Issuer:|SHA256:" || true
+          apk=app/build/outputs/apk/release/app-release.apk
+          python3 - "$apk" <<'PY'
+          import sys
+          from collections import defaultdict
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          apk = Path(sys.argv[1])
+          size = apk.stat().st_size
+          print(f"APK size: {size:,} bytes ({size / 1024**2:.2f} MiB)")
+          with ZipFile(apk) as archive:
+              files = [entry for entry in archive.infolist() if not entry.is_dir()]
+              totals = defaultdict(int)
+              for entry in files:
+                  parts = entry.filename.split("/")
+                  if len(parts) >= 3 and parts[0] == "lib":
+                      totals[parts[1]] += entry.file_size
+              print(f"Uncompressed native bytes by ABI: {dict(sorted(totals.items()))}")
+              for entry in sorted(files, key=lambda entry: entry.compress_size, reverse=True)[:10]:
+                  print(f"{entry.compress_size:>12,} packed bytes  {entry.filename}")
+              if size >= 170 * 1024**2:
+                  sys.exit("APK must be smaller than 170 MiB")
+              if set(totals) != {"arm64-v8a"}:
+                  sys.exit("APK must contain only arm64-v8a native libraries")
+              engines = [entry for entry in files if entry.filename == "lib/arm64-v8a/libxul.so"]
+              if len(engines) != 1 or engines[0].compress_type != ZIP_DEFLATED:
+                  sys.exit("APK must contain one DEFLATED arm64-v8a libxul.so")
+          PY
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$apksigner"
+          certs=$("$apksigner" verify --print-certs "$apk")
+          printf '%s\n' "$certs"
+          actual=$(printf '%s\n' "$certs" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p')
+          expected=85C4C6C76F8B0D10FC986C265B78E465E367E7DFBE12BD1D7F4AD38D9AFBB678
+          if [[ "${actual^^}" != "$expected" ]]; then
+            echo "::error::APK signer does not match the v2.1 release signer"
+            exit 1
+          fi
+          sha256sum "$apk"
 
       - name: Prepare APK artifact
         run: |
@@ -109,17 +155,35 @@ jobs:
           path: dist/AIStudioProxyHelper-v${{ env.VERSION_NAME }}.apk
           retention-days: 30
 
-      - name: Publish GitHub Release (Formal APK only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  publish-apk:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.candidate_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Publish Verified Candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
         run: |
-          TAG="v${VERSION_NAME}"
-          ASSET="dist/AIStudioProxyHelper-v${VERSION_NAME}.apk"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; skipping publish."
-          else
-            gh release create "$TAG" "$ASSET" \
-              --title "AIStudioProxyHelper ${TAG}" \
-              --generate-notes
-          fi
+          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$CANDIDATE_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
+          run=$(gh api "repos/$GH_REPO/actions/runs/$CANDIDATE_RUN_ID")
+          jq -e --arg sha "$GITHUB_SHA" '
+            .head_sha == $sha and .head_branch == "main" and
+            .path == ".github/workflows/build-apk.yml" and .conclusion == "success" and
+            (.event == "push" or .event == "workflow_dispatch")
+          ' <<< "$run" >/dev/null
+          gh run download "$CANDIDATE_RUN_ID" -n AIStudioProxyHelper-APK -D dist
+          version=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)"$/\1/p' app/build.gradle.kts)
+          tag="v$version"
+          asset="dist/AIStudioProxyHelper-$tag.apk"
+          printf '%s  %s\n' "${CANDIDATE_SHA256,,}" "$asset" | sha256sum --check
+          gh release create "$tag" "$asset" --target "$GITHUB_SHA" \
+            --title "AIStudioProxyHelper $tag" --generate-notes
