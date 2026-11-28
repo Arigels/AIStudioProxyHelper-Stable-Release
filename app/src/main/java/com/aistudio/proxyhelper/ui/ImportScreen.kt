@@ -46,7 +46,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +68,8 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ImportScreen(
     uiState: MainUiState,
+    cookieText: String,
+    onCookieTextChange: (String) -> Unit,
     onImportCookies: (rawCookies: String, probeMulti: Boolean, namePrefix: String?) -> Unit,
     onBuiltInLoginResult: (success: Boolean, message: String, importedCount: Int) -> Unit,
     onGoToAccounts: () -> Unit,
@@ -76,19 +77,8 @@ fun ImportScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var cookieText by rememberSaveable { mutableStateOf("") }
     var firstGuideExpanded by rememberSaveable { mutableStateOf(true) }
     var multiGuideExpanded by rememberSaveable { mutableStateOf(false) }
-
-    // 仅在收到本次手动导入成功时清空输入框，失败时保留以便重试
-    LaunchedEffect(uiState.lastImportSeq) {
-        if (uiState.lastImportSeq > 0L &&
-            uiState.lastImportResult?.success == true &&
-            !uiState.lastImportFromBuiltIn
-        ) {
-            cookieText = ""
-        }
-    }
 
     val loginLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -131,7 +121,7 @@ fun ImportScreen(
                 if (text.isBlank()) {
                     onShowMessage("选中的文件是空的")
                 } else {
-                    cookieText = text
+                    onCookieTextChange(text)
                     onShowMessage("已从文件读取（${text.length} 字符），点击下方按钮即可导入")
                 }
             }.onFailure { e ->
@@ -311,7 +301,7 @@ fun ImportScreen(
                             if (clip.isBlank()) {
                                 onShowMessage("剪贴板是空的，请先复制 Cookie JSON")
                             } else {
-                                cookieText = clip
+                                onCookieTextChange(clip)
                                 onShowMessage("已从系统剪贴板读取（${clip.length} 字符）")
                             }
                         },
@@ -347,7 +337,7 @@ fun ImportScreen(
 
                 OutlinedTextField(
                     value = cookieText,
-                    onValueChange = { cookieText = it },
+                    onValueChange = onCookieTextChange,
                     label = { Text("Cookie JSON 内容") },
                     placeholder = { Text("在这里粘贴...") },
                     minLines = 4,

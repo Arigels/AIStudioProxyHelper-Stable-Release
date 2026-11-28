@@ -68,8 +68,6 @@ data class MainUiState(
     val agentAnswer: String? = null,
     val importingCookie: Boolean = false,
     val lastImportResult: ImportResult? = null,
-    val lastImportFromBuiltIn: Boolean = false,
-    val lastImportSeq: Long = 0L,
     val showViewAccountsAction: Boolean = false,
     val navigateToAccountsSeq: Long = 0L,
     val snackbarMessage: String? = null,
@@ -143,6 +141,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private val _manualImportDraft = MutableStateFlow("")
+    val manualImportDraft: StateFlow<String> = _manualImportDraft.asStateFlow()
+
+    fun updateManualImportDraft(text: String) {
+        _manualImportDraft.value = text
+    }
 
     init {
         if (!settingsRepo.hasImportedAccount &&
@@ -853,8 +858,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     importingCookie = false,
                     lastImportResult = ImportResult(success = false, message = tip),
-                    lastImportFromBuiltIn = false,
-                    lastImportSeq = it.lastImportSeq + 1L,
                     showViewAccountsAction = false,
                     snackbarMessage = "这份内容不像 AI Studio 登录 Cookie，已拦下（详见下方提示）"
                 )
@@ -885,6 +888,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 res.copy(message = CookiePreflight.translateServerError(res.message))
             }
             if (res.success) {
+                _manualImportDraft.compareAndSet(rawCookies, "")
                 markImportConfirmed()
                 refreshServiceStatus(silent = true)
             } else {
@@ -894,8 +898,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     importingCookie = false,
                     lastImportResult = shown,
-                    lastImportFromBuiltIn = false,
-                    lastImportSeq = it.lastImportSeq + 1L,
                     showViewAccountsAction = res.success && hadAccountBefore,
                     navigateToAccountsSeq = if (res.success && !hadAccountBefore) {
                         it.navigateToAccountsSeq + 1L
@@ -925,8 +927,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         message = cleanMsg,
                         importedCount = importedCount.coerceAtLeast(1)
                     ),
-                    lastImportFromBuiltIn = true,
-                    lastImportSeq = it.lastImportSeq + 1L,
                     showViewAccountsAction = hadAccountBefore,
                     navigateToAccountsSeq = if (!hadAccountBefore) {
                         it.navigateToAccountsSeq + 1L
@@ -945,8 +945,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         message = cleanMsg,
                         importedCount = 0
                     ),
-                    lastImportFromBuiltIn = true,
-                    lastImportSeq = it.lastImportSeq + 1L,
                     showViewAccountsAction = false,
                     snackbarMessage = cleanMsg
                 )
