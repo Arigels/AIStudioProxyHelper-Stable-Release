@@ -7,23 +7,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import com.aistudio.proxyhelper.automation.AutomationController
+import android.app.DownloadManager
+import android.os.Environment
+import android.widget.Toast
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.net.LogCollector
 
-sealed class TermuxDispatchResult {
-    abstract val command: String
-
-    data class SentToTermux(override val command: String) : TermuxDispatchResult()
-
-    data class AutomatedByAccessibility(override val command: String) : TermuxDispatchResult()
-
-    data class FallbackCopied(
-        override val command: String,
-        val reason: String
-    ) : TermuxDispatchResult()
-}
+enum class TermuxDispatchResult { SentToTermux, DispatchFailed }
 
 object TermuxBridge {
 
@@ -40,27 +31,25 @@ object TermuxBridge {
     private const val TERMUX_BASH = "/data/data/com.termux/files/usr/bin/bash"
     private const val TERMUX_HOME = "/data/data/com.termux/files/home"
 
-    /** 把命令输出同时写文件，并回传到 App 的本地日志收集器。 */
-    private const val CAPTURE_SUFFIX =
-        " 2>&1 | tee ~/.aistudio_last.log; " +
-            "curl -s -m 5 -X POST --data-binary @~/.aistudio_last.log " +
-            "http://127.0.0.1:8099/log >/dev/null 2>&1 || true"
+    // 回传进行中的最新输出；退出时另外上传末段日志并保留业务进程的退出码。
+    private const val PROGRESS_TEE =
+        " >(last=-3; while IFS= read -r line; do " +
+            "if (( SECONDS - last >= 3 )); then last=\$SECONDS; " +
+            "printf '%s\\n' \"\$line\" | curl --noproxy '*' -s -m 2 --data-binary @- " +
+            "http://127.0.0.1:8099/log >/dev/null; fi; done)"
+    private fun captureOutput(command: String, progress: Boolean = false): String {
+        val progressPipe = if (progress) PROGRESS_TEE else ""
+        return "($command) 2>&1 | tee ~/.aistudio_last.log$progressPipe; rc=\${PIPESTATUS[0]}; " +
+            "tail -c 65536 ~/.aistudio_last.log | curl --noproxy '*' -s -m 5 --data-binary @- " +
+            "http://127.0.0.1:8099/log >/dev/null 2>&1; exit \"\$rc\""
+    }
 
-    /** B08：部署前环境自检。输出写独立文件，不覆盖反代日志 ~/.aistudio_last.log。 */
     private const val ENV_PROBE_BODY =
-        "echo \"ENV_BEGIN\"; " +
-            "echo \"PY=\$(command -v python || echo MISSING)\"; " +
+        "echo \"PY=\$(command -v python || echo MISSING)\"; " +
             "echo \"PYVER=\$(python -V 2>&1 || echo MISSING)\"; " +
-            "echo \"UV=\$(command -v uv || echo MISSING)\"; " +
-            "echo \"ENV_END\""
+            "echo \"UV=\$(command -v uv || echo MISSING)\""
 
-    private const val ENV_PROBE_SUFFIX =
-        " 2>&1 | tee ~/.aistudio_env.log; " +
-            "curl -s -m 5 -X POST --data-binary @~/.aistudio_env.log " +
-            "http://127.0.0.1:8099/log >/dev/null 2>&1 || true"
-
-    const val URL_TERMUX_FDROID = "https://f-droid.org/packages/com.termux/"
-    const val URL_TERMUX_GITHUB = "https://github.com/termux/termux-app/releases"
+    private const val APK_RELEASE = "https://github.com/termux/termux-app/releases/download/v0.118.3/"
     const val URL_UPSTREAM_REPO = "https://github.com/DeconstructedCube/aistudio-api"
     const val URL_AISTUDIO = "https://aistudio.google.com/"
 
@@ -112,28 +101,17 @@ object TermuxBridge {
         val ensureRepoBlock = buildString {
             append("pkg update -y && pkg install -y git && ")
             append("if [ -d $dirExpr/.git ]; then ")
-            append("cd $dirExpr && git pull --ff-only || true; ")
+            append("cd $dirExpr && (git pull --ff-only || true); ")
             append("else ")
             append("git clone $repoQuoted $dirExpr && cd $dirExpr; ")
             append("fi")
         }
 
-        val enableExternalBlock =
-            "(mkdir -p ~/.termux && " +
-                "(grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null " +
-                "&& sed -i 's/^allow-external-apps.*/allow-external-apps = true/' ~/.termux/termux.properties " +
-                "|| echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
-                "termux-reload-settings || true)"
-
         return when (action) {
-            TermuxAction.ENABLE_EXTERNAL_APPS -> {
-                enableExternalBlock
-            }
+            TermuxAction.ENABLE_EXTERNAL_APPS -> "(set -e; mkdir -p \"\$HOME/.termux\"; cfg=\"\$HOME/.termux/termux.properties\"; src=\"\$cfg\"; [ -f \"\$src\" ] || src=/dev/null; tmp=\$(mktemp \"\$HOME/.termux/termux.properties.XXXXXX\"); trap 'rm -f \"\$tmp\"' EXIT; awk '!/^[[:space:]]*allow-external-apps([[:space:]]*[:=]|[[:space:]]+|\$)/ { print } END { print \"allow-external-apps = true\" }' \"\$src\" > \"\$tmp\"; mv -f \"\$tmp\" \"\$cfg\"; termux-reload-settings)"
 
             TermuxAction.INSTALL_AND_START -> {
-                "($enableExternalBlock && (termux-wake-lock 2>/dev/null || true) && " +
-                    "$envExports && $ensureRepoBlock && bash install.sh --start --port $port$proxyFlag)" +
-                    CAPTURE_SUFFIX
+                "$envExports && $ensureRepoBlock && bash install.sh --start --port $port$proxyFlag"
             }
 
             TermuxAction.INSTALL_ONLY -> {
@@ -142,23 +120,9 @@ object TermuxBridge {
 
             TermuxAction.START_SERVICE -> {
                 val stopBlock = buildStopByPortBlock(port)
-                val startStep = "cd $dirExpr && $envExports && (termux-wake-lock 2>/dev/null || true) && " +
-                    "(set -o pipefail; bash start.sh --port $port 2>&1 | tee ~/.aistudio_last.log)"
-                "if [ ! -d $dirExpr ]; then " +
-                    "curl -s -m 2 -X POST --data-binary '[启动] 启动失败：尚未安装 aistudio-api' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "exit 1; " +
-                    "fi; " +
-                    "$stopBlock; " +
+                "[ -d $dirExpr ] || exit 1; $stopBlock; " +
                     "if [ \"\$_stop_ok\" -eq 1 ]; then sleep 1; fi; " +
-                    "if [ \"\$_cleanup_failed\" -eq 1 ]; then " +
-                    "echo '前置清理失败，已继续启动'; " +
-                    "curl -s -m 2 -X POST --data-binary '[启动] 前置清理失败，已继续启动' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "fi; " +
-                    "if ! ($startStep); then " +
-                    "curl -s -m 3 -X POST --data-binary @~/.aistudio_last.log http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "curl -s -m 2 -X POST --data-binary '[启动] 启动失败：start.sh 异常退出' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "exit 1; " +
-                    "fi"
+                    "cd $dirExpr && $envExports && bash start.sh --port $port"
             }
 
             TermuxAction.STOP_SERVICE -> {
@@ -239,122 +203,87 @@ object TermuxBridge {
             "fi"
     }
 
-    /**
-     * Execute an action in Termux using the smoothest available method:
-     * 1) If preferAccessibility is true (e.g. first-time install before external-apps is ready)
-     *    and Accessibility auto-controller is active -> auto-open Termux, paste & press Enter.
-     * 2) Try official Termux RUN_COMMAND IPC.
-     * 3) If IPC fails and Accessibility is active -> auto-open Termux, paste & press Enter.
-     * 4) Otherwise -> copy command & open Termux for one-tap manual paste.
-     */
     fun runInTermux(
         context: Context,
         action: TermuxAction,
         settings: ProxySettings,
-        preferAccessibility: Boolean = false
+        requestId: String = ""
     ): TermuxDispatchResult {
         val command = buildCommand(action, settings)
 
-        if (!isTermuxInstalled(context)) {
-            copyToClipboard(context, action.title, command)
-            return TermuxDispatchResult.FallbackCopied(
-                command = command,
-                reason = "未检测到 Termux，请先安装 64 位版本后再试。"
-            )
-        }
-
-        // 首次 / 优先走无障碍：交给 AccessibilityService 全自动完成
-        if (preferAccessibility && AutomationController.isServiceConnected()) {
-            if (AutomationController.enqueueAndRun(context, command, action.title)) {
-                return TermuxDispatchResult.AutomatedByAccessibility(command)
+        val script = when (action) {
+            TermuxAction.INSTALL_AND_START -> {
+                val signal = "curl --noproxy '*' -s -m 3 http://127.0.0.1:8099/deploy/$requestId --data-binary"
+                val captured = captureOutput(command, progress = true)
+                "$signal started >/dev/null; ( $captured ); rc=\$?; " +
+                    "$signal \"\$rc\" >/dev/null; exit \"\$rc\""
             }
-        }
-
-        // 无障碍不可用时，退化为手动粘贴：复制命令并打开 Termux
-        if (action == TermuxAction.ENABLE_EXTERNAL_APPS) {
-            if (AutomationController.isServiceEnabled(context) &&
-                AutomationController.enqueueAndRun(context, command, action.title)
-            ) {
-                return TermuxDispatchResult.AutomatedByAccessibility(command)
-            }
-            copyToClipboard(context, "开启 Termux 一键调用", command)
-            openTermux(context)
-            return TermuxDispatchResult.FallbackCopied(
-                command = command,
-                reason = "已复制设置命令并打开 Termux，长按屏幕点「粘贴」并回车执行一次即可。"
-            )
-        }
-
-        // 命令执行完后保留终端界面，方便用户查看日志和报错
-        val wrappedForInteractive = if (action.runInBackground) {
-            command
-        } else {
-            "$command; echo ''; echo '===== 任务执行结束（按回车退出当前窗口）====='; read -r _"
+            TermuxAction.START_SERVICE -> "( ${captureOutput(command)} ); rc=\$?; " +
+                "if [ \"\$rc\" -ne 0 ]; then curl --noproxy '*' -s -m 3 --data-binary '[启动] 启动失败' " +
+                "http://127.0.0.1:8099/log >/dev/null; fi; exit \"\$rc\""
+            else -> command
         }
 
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
-            putExtra(EXTRA_ARGUMENTS, arrayOf("-lc", wrappedForInteractive))
+            putExtra(EXTRA_ARGUMENTS, arrayOf("-lc", script))
             putExtra(EXTRA_WORKDIR, TERMUX_HOME)
             putExtra(EXTRA_BACKGROUND, action.runInBackground)
             putExtra(EXTRA_SESSION_ACTION, if (action.runInBackground) "2" else "0")
         }
 
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            TermuxDispatchResult.SentToTermux(command)
-        } catch (_: Exception) {
-            if (AutomationController.isServiceConnected() &&
-                AutomationController.enqueueAndRun(context, command, action.title)
-            ) {
-                TermuxDispatchResult.AutomatedByAccessibility(command)
-            } else {
-                copyToClipboard(context, action.title, command)
-                TermuxDispatchResult.FallbackCopied(
-                    command = command,
-                    reason = "已复制「${action.title}」命令，请在弹窗里点「打开 Termux 去粘贴」后长按粘贴并回车。"
-                )
-            }
+        val service = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
+        }.getOrNull()
+        return if (service != null) {
+            TermuxDispatchResult.SentToTermux
+        } else {
+            TermuxDispatchResult.DispatchFailed
         }
     }
 
-    /**
-     * Explicit manual copy + open Termux (when user chooses to skip Accessibility).
-     */
     fun copyAndOpenTermux(
         context: Context,
         action: TermuxAction,
         settings: ProxySettings
-    ): TermuxDispatchResult.FallbackCopied {
+    ): Boolean {
         val command = buildCommand(action, settings)
         copyToClipboard(context, action.title, command)
-        openTermux(context)
-        return TermuxDispatchResult.FallbackCopied(
-            command = command,
-            reason = "已复制「${action.title}」命令并打开 Termux，请长按屏幕点「粘贴」并回车执行。"
-        )
+        return openTermux(context)
     }
 
-    private fun isTermuxInstalled(context: Context): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    TERMUX_PACKAGE,
-                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
-                )
+    fun downloadTermux(context: Context) {
+        val abi = if ("arm64-v8a" in Build.SUPPORTED_ABIS) "arm64-v8a" else "universal"
+        val name = "termux-app_v0.118.3+github-debug_$abi.apk"
+        val app = context.applicationContext
+        val failed = { Toast.makeText(app, "Termux 下载失败。请检查网络后重试。", Toast.LENGTH_LONG).show() }
+        runCatching {
+            val manager = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val request = DownloadManager.Request(Uri.parse(APK_RELEASE + name.replace("+", "%2B")))
+                .setTitle(name)
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            val filename = "Termux-${System.currentTimeMillis()}-$abi.apk"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
             } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(TERMUX_PACKAGE, 0)
+                request.setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, filename)
             }
-            true
-        } catch (_: Exception) {
-            false
-        }
+            val id = manager.enqueue(request)
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
+                    app.unregisterReceiver(this)
+                    manager.query(DownloadManager.Query().setFilterById(id))?.use {
+                        if (it.moveToFirst() && it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_FAILED) failed()
+                    }
+                }
+            }
+            androidx.core.content.ContextCompat.registerReceiver(app, receiver,
+                android.content.IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+        }.onFailure { failed() }
     }
 
     fun copyToClipboard(context: Context, label: String, text: String) {
@@ -437,7 +366,7 @@ object TermuxBridge {
     /** 执行任意 shell 命令（供 AI 助手排障使用），输出会回传到 App 日志。 */
     fun runRawCommand(context: Context, command: String): Boolean {
         if (command.isBlank()) return false
-        val wrapped = "($command)$CAPTURE_SUFFIX"
+        val wrapped = captureOutput(command)
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
@@ -459,8 +388,9 @@ object TermuxBridge {
     }
 
     /** 发一次环境探测；返回 false 表示命令都没发出去（权限未开或 Termux 未就绪）。 */
-    fun runEnvProbe(context: Context): Boolean {
-        val wrapped = "($ENV_PROBE_BODY)$ENV_PROBE_SUFFIX"
+    fun runEnvProbe(context: Context, requestId: String): Boolean {
+        val wrapped = "($ENV_PROBE_BODY) | curl --noproxy '*' -fsS -m 4 --data-binary @- " +
+            "http://127.0.0.1:8099/probe/$requestId"
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
@@ -497,8 +427,9 @@ object TermuxBridge {
         val trimmed = raw.trim().ifBlank { "\$HOME/aistudio-api" }
         return when {
             trimmed == "~" -> "\"\$HOME\""
-            trimmed.startsWith("~/") -> "\"\$HOME/${trimmed.removePrefix("~/").replace("\"", "\\\"")}\""
-            trimmed.startsWith("\$HOME") -> "\"${trimmed.replace("\"", "\\\"")}\""
+            trimmed == "\$HOME" -> "\"\$HOME\""
+            trimmed.startsWith("~/") || trimmed.startsWith("\$HOME/") ->
+                "\"\$HOME\"/" + shellQuote(trimmed.substringAfter('/'))
             else -> shellQuote(trimmed)
         }
     }

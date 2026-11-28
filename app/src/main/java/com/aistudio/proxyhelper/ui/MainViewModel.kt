@@ -8,7 +8,6 @@ import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentLine
 import com.aistudio.proxyhelper.agent.AgentMode
-import com.aistudio.proxyhelper.automation.AutomationController
 import com.aistudio.proxyhelper.data.CookiePreflight
 import com.aistudio.proxyhelper.data.EnvironmentStatus
 import com.aistudio.proxyhelper.data.ErrorFinding
@@ -45,11 +44,13 @@ data class MainUiState(
     val environment: EnvironmentStatus = EnvironmentStatus(),
     val service: ServiceStatus = ServiceStatus(),
     val hasDeployed: Boolean = false,
-    val externalAppsSetupDone: Boolean = false,
-    val automationStatus: String? = null,
+    val checkingTermux: Boolean = false,
+    val offerConfiguration: Boolean = false,
+    val awaitingConfirmation: Boolean = false,
+    val deployMessage: String = "",
     val deploying: Boolean = false,
-    val deployStartedAt: Long = 0L,
-    val deployStage: String = "准备中",
+    val dependencyCommand: String = "",
+    val dependencyFailures: Int = 0,
     val deployError: String? = null,
     val agentBaseUrl: String = "",
     val agentApiKey: String = "",
@@ -67,7 +68,6 @@ data class MainUiState(
     val agentAnswer: String? = null,
     val importingCookie: Boolean = false,
     val lastImportResult: ImportResult? = null,
-    val lastDispatchedCommand: String? = null,
     val snackbarMessage: String? = null,
     val showPasteDialog: Boolean = false,
     val pasteDialogCommand: String = "",
@@ -99,13 +99,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val ACTION_DISPATCH_POLL_INTERVAL_MS = 1500L
         private const val ACTION_DISPATCH_TIMEOUT_MS = 20_000L
+        private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
+        private const val STOP_FAILED = "无法向 Termux 发送停止命令。请检查 Termux 授权和外部调用后重试。"
     }
 
     private val settingsRepo = SettingsRepository(application)
     private val apiClient = ProxyApiClient()
     private var acknowledgedNetworkKey: String? = null
+    var foreground = false
+        set(value) {
+            field = value
+            if (!value && settingsRepo.deploymentId.startsWith("manual-")) {
+                settingsRepo.recordDeploymentSignal(settingsRepo.deploymentId, "started")
+            }
+        }
+
     private var actionMonitorJob: Job? = null
     private var dispatchSeq: Long = 0L
+    private var stoppingPort: Int? = null
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -113,7 +124,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastOnlineAt = settingsRepo.lastOnlineAt,
             environment = EnvironmentChecker.inspect(application),
             hasDeployed = settingsRepo.hasDeployed,
-            externalAppsSetupDone = settingsRepo.externalAppsSetupDone,
+            deploying = settingsRepo.deploymentId.isNotEmpty(),
+            awaitingConfirmation = settingsRepo.deploymentId.isNotEmpty(),
+            deployMessage = if (settingsRepo.deploymentId.isEmpty()) "" else DEPLOY_UNCONFIRMED,
             agentBaseUrl = settingsRepo.agentBaseUrl,
             agentApiKey = settingsRepo.agentApiKey,
             agentModel = settingsRepo.agentModel,
@@ -129,11 +142,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         startStatusPolling()
-        viewModelScope.launch {
-            AutomationController.statusMessage.collect { msg ->
-                _uiState.update { it.copy(automationStatus = msg) }
-            }
-        }
         viewModelScope.launch {
             OverlayState.lastErrorState.collect { (finding, at) ->
                 _uiState.update { it.copy(lastError = finding, lastErrorAt = at) }
@@ -232,8 +240,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val currentSettings = _uiState.value.settings
             val wasOnline = _uiState.value.service.online
+            val attempt = settingsRepo.deploymentId
             val status = apiClient.fetchServiceStatus(currentSettings)
-            if (status.online) {
+            if (attempt != settingsRepo.deploymentId || currentSettings != _uiState.value.settings) return@launch
+            if (status.lastCheckedAt < _uiState.value.service.lastCheckedAt) return@launch
+            if (!status.online && currentSettings.port == stoppingPort) return@launch
+            if (attempt.isNotEmpty()) reconcileDeployment(attempt)
+            val idle = settingsRepo.deploymentId.isEmpty()
+            if (status.online && idle && attempt.isEmpty()) {
                 // 只有 /health 真的在线才算部署成功；命令发出（dispatch）绝不写这里
                 if (!_uiState.value.service.online) {
                     LogCollector.append("[部署] verified online port=${currentSettings.port}")
@@ -247,10 +261,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     service = status,
                     statusLoaded = true,
                     networkVerdict = if (status.online) null else it.networkVerdict,
-                    hasDeployed = it.hasDeployed || status.online,
-                    deploySucceeded = it.deploySucceeded || status.online,
-                    deploying = if (status.online) false else it.deploying,
-                    deployStartedAt = if (status.online) 0L else it.deployStartedAt
+                    hasDeployed = settingsRepo.hasDeployed,
+                    deploySucceeded = settingsRepo.deploySucceeded
                 )
             }
             if (status.online) {
@@ -266,7 +278,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun updateOverlaySnapshot(status: ServiceStatus) {
         val ctx = getApplication<Application>()
         val termuxInstalled = EnvironmentChecker.isTermuxInstalled(ctx)
-        val accessibilityEnabled = AutomationController.isServiceEnabled(ctx)
         val phase = ProgressTracker.analyze(LogCollector.getLog(200))
         val visibleError = if (status.online) null else phase.error
         val state = _uiState.value
@@ -280,16 +291,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "Google 拒绝了访问：先确认梯子正常，再重新导入 Cookie"
             visibleError != null -> "出错了，点开 App 按提示修复"
             state.deploying -> "正在${phase.label}，编译阶段没输出是正常的，请耐心等"
-            !termuxInstalled -> "还没安装 Termux，去 F-Droid 下载"
-            !accessibilityEnabled -> "建议开启自动操控权限，可自动完成搭建操作"
-            // 只有「从没部署成功过」才提示去点半自动部署；已部署过但服务没跑时，界面上是「重启反代」
-            !state.deploySucceeded -> "点「半自动部署反代」开始"
+            !termuxInstalled -> "请下载 Termux。"
+            !state.deploySucceeded -> "点「一键部署反代」开始"
             else -> "反代尚未启动，进入App点击「重启反代」重新拉起服务"
         }
 
-        if (visibleError != null) {
-            OverlayState.deployStartedAt = 0L
-        }
 
         if (status.online) {
             OverlayState.scanIncrementalLogs()
@@ -306,9 +312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _uiState.update {
             it.copy(
-                deployStage = phase.label,
                 deployError = visibleError,
-                deploying = if (visibleError != null) false else it.deploying,
                 publicNetworkAlert = alertToShow,
                 lastError = latestError,
                 lastErrorAt = latestErrorAt
@@ -326,7 +330,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 deploying = state.deploying,
                 hasDeployed = state.hasDeployed,
                 termuxInstalled = termuxInstalled,
-                a11yEnabled = accessibilityEnabled,
                 localBaseUrl = state.settings.localBaseUrl
             )
         )
@@ -356,9 +359,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         executeTermuxActionInternal(action, skipVpnCheck = false)
     }
 
-    /** 悬浮窗「开始半自动部署」入口：VPN 已在悬浮窗确认过，不再弹 App 内确认框 */
+    /** 悬浮窗和页面共用权限、联网检查及在途状态。 */
     fun startDeployFromOverlay() {
-        executeTermuxActionInternal(TermuxAction.INSTALL_AND_START, skipVpnCheck = true)
+        executeTermuxActionInternal(TermuxAction.INSTALL_AND_START, skipVpnCheck = false)
     }
 
     /** 悬浮窗「启动反代」入口 */
@@ -495,156 +498,157 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun executeTermuxActionInternal(action: TermuxAction, skipVpnCheck: Boolean) {
+    private fun executeTermuxActionInternal(
+        action: TermuxAction,
+        skipVpnCheck: Boolean,
+        allowMissingDependencies: Boolean = false
+    ) {
         val ctx = getApplication<Application>()
         val settings = _uiState.value.settings
         val env = EnvironmentChecker.inspect(ctx)
         _uiState.update { it.copy(environment = env) }
 
-        val isDeploy = action == TermuxAction.INSTALL_AND_START ||
-            action == TermuxAction.INSTALL_ONLY
-        if (isDeploy && !skipVpnCheck) {
-            _uiState.update {
-                it.copy(showVpnReminder = true, pendingDeployAction = action)
-            }
-            return
-        }
-
-        if (!env.termuxInstalled) {
-            val cmd = TermuxBridge.buildCommand(action, settings)
-            TermuxBridge.copyToClipboard(ctx, action.title, cmd)
-            _uiState.update {
-                it.copy(
-                    lastDispatchedCommand = cmd,
-                    snackbarMessage = "未检测到 Termux，请先从 F-Droid 或 GitHub 安装；命令已复制。"
-                )
-            }
-            return
-        }
-
-        if (isDeploy || action == TermuxAction.UPDATE_AND_REBUILD) {
-            LogCollector.clear()
-        }
-
-        // 部署类动作：无障碍已连接就走自动粘贴；不可用才退回「复制 + 弹窗」
-        if (isDeploy) {
-            OverlayState.deployStartedAt = System.currentTimeMillis()
-        }
+        val deploy = action == TermuxAction.INSTALL_AND_START
+        if (action == TermuxAction.STOP_SERVICE && stoppingPort == settings.port) return
+        if (deploy && (_uiState.value.checkingTermux || settingsRepo.deploymentId.isNotEmpty())) return
         if (action == TermuxAction.ENABLE_EXTERNAL_APPS) {
-            runManualFallback(action)
+            if (_uiState.value.offerConfiguration && !_uiState.value.checkingTermux && settingsRepo.deploymentSignal.isEmpty()) {
+                val opened = TermuxBridge.copyAndOpenTermux(ctx, action, settings)
+                showMessage(if (opened) "命令已复制。请在 Termux 粘贴并回车执行。" else "命令已复制。请手动打开 Termux。")
+            }
             return
         }
-
-        val preferAccessibility = !settingsRepo.externalAppsSetupDone ||
-            !env.termuxRunCommandGranted
-
-        // 用户主动停服：给悬浮窗留标记，免得「频繁掉线」统计把这次主动下线也算进去
+        if (!env.termuxInstalled || !env.termuxRunCommandGranted) {
+            showMessage(if (action == TermuxAction.STOP_SERVICE) STOP_FAILED else "请先安装并授权 Termux。")
+            return
+        }
+        if (deploy) _uiState.update { it.copy(offerConfiguration = false, dependencyCommand = "", deployMessage = "") }
+        val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val vpn = network?.getNetworkCapabilities(network.activeNetwork)
+            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+        if ((deploy || action == TermuxAction.INSTALL_ONLY) && !skipVpnCheck && !vpn) {
+            _uiState.update { it.copy(showVpnReminder = true, pendingDeployAction = action) }
+            return
+        }
+        if (deploy) {
+            _uiState.update { it.copy(checkingTermux = true, deployMessage = "正在检查 Termux 外部调用。") }
+            viewModelScope.launch {
+                val id = java.util.UUID.randomUUID().toString()
+                var report: String? = null
+                if (TermuxBridge.runEnvProbe(ctx, id)) {
+                    for (poll in 1..24) {
+                        delay(250)
+                        val body = LogCollector.environmentReport(id)
+                        if (!body.isNullOrBlank()) {
+                            report = body
+                            break
+                        }
+                    }
+                }
+                if (report == null) {
+                    _uiState.update { it.copy(checkingTermux = false, offerConfiguration = true, deployMessage = "探测未收到本次回执。") }
+                    return@launch
+                }
+                val py = Regex("""(?m)^PYVER=Python 3\.(\d+)""").find(report)
+                val missing = when {
+                    !report.contains(Regex("""(?m)^PY=/""")) || (py?.groupValues?.get(1)?.toIntOrNull() ?: 0) < 11 -> "Python 3.11 或更高版本"
+                    !report.contains(Regex("""(?m)^UV=/""")) -> "uv"
+                    else -> null
+                }
+                if (missing != null && !allowMissingDependencies) {
+                    val repair = if (missing == "uv") "pkg install -y uv" else "pkg install -y python"
+                    _uiState.update {
+                        it.copy(checkingTermux = false, dependencyCommand = repair, dependencyFailures = it.dependencyFailures + 1, deployMessage = "Termux 外部调用已就绪。\n缺少 $missing。请在 Termux 依次执行以下命令，再点击「一键部署反代」。\npkg update -y && pkg upgrade -y\n$repair")
+                    }
+                    return@launch
+                }
+                if (apiClient.probeHealth(settings)) {
+                    _uiState.update { it.copy(checkingTermux = false, deployMessage = "") }
+                    refreshServiceStatus()
+                    return@launch
+                }
+                if (settingsRepo.deploymentId.isNotEmpty()) {
+                    _uiState.update { it.copy(checkingTermux = false) }
+                    return@launch
+                }
+                LogCollector.clear()
+                settingsRepo.beginDeployment(id, settings.port)
+                val result = TermuxBridge.runInTermux(ctx, action, settings, id)
+                if (result == TermuxDispatchResult.DispatchFailed) {
+                    settingsRepo.endDeployment(false)
+                    _uiState.update { it.copy(checkingTermux = false, offerConfiguration = true, deployMessage = "部署命令发送失败。") }
+                } else {
+                    OverlayState.deployStartedAt = settingsRepo.deploymentTime
+                    _uiState.update { it.copy(checkingTermux = false, deploying = true,
+                        awaitingConfirmation = false,
+                        deployMessage = "Termux 外部调用已就绪。\n正在等待 Termux 部署，请查看原会话的进度。\n请点开 Termux 的部署会话通知，查看原会话。") }
+                }
+            }
+            return
+        }
+        if (action == TermuxAction.UPDATE_AND_REBUILD || action == TermuxAction.INSTALL_ONLY) LogCollector.clear()
         if (action == TermuxAction.STOP_SERVICE) {
             ctx.getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
-                .edit()
-                .putLong("manual_stop_at", System.currentTimeMillis())
-                .apply()
+                .edit().putLong("manual_stop_at", System.currentTimeMillis()).apply()
         }
-
-        val dispatchMarker = "[派发#${++dispatchSeq}] action=${action.name} port=${settings.port}"
-        LogCollector.append(dispatchMarker)
-        when (val result = TermuxBridge.runInTermux(ctx, action, settings, preferAccessibility)) {
-            is TermuxDispatchResult.AutomatedByAccessibility -> {
-                val markDeployed = action == TermuxAction.INSTALL_AND_START ||
-                    action == TermuxAction.INSTALL_ONLY
-                val markExternal = action == TermuxAction.INSTALL_AND_START ||
-                    action == TermuxAction.ENABLE_EXTERNAL_APPS
-                // 命令发出只代表 dispatched，不代表部署成功：hasDeployed 只由 refreshServiceStatus 写
-                if (markExternal) settingsRepo.externalAppsSetupDone = true
-                _uiState.update {
-                    it.copy(
-                        lastDispatchedCommand = result.command,
-                        externalAppsSetupDone = it.externalAppsSetupDone || markExternal,
-                        deploying = it.deploying || markDeployed,
-                        deployStartedAt = if (markDeployed && !it.deploying) {
-                            System.currentTimeMillis()
-                        } else {
-                            it.deployStartedAt
-                        },
-                        snackbarMessage = "正在自动操控 Termux 执行「${action.title}」（已派发未回话），请勿切出..."
-                    )
-                }
+        val marker = "[派发#${++dispatchSeq}] action=${action.name} port=${settings.port}"
+        LogCollector.append(marker)
+        val result = TermuxBridge.runInTermux(ctx, action, settings)
+        if (result == TermuxDispatchResult.SentToTermux) {
+            showMessage("已向 Termux 发送「${action.title}」。")
+            if (action in setOf(TermuxAction.START_SERVICE, TermuxAction.STOP_SERVICE, TermuxAction.ACQUIRE_WAKELOCK)) {
+                monitorActionDispatch(action, settings, marker)
             }
+        } else if (action == TermuxAction.STOP_SERVICE) {
+            showMessage(STOP_FAILED)
+        } else {
+            copyActionCommand(action)
+        }
+    }
 
-            is TermuxDispatchResult.SentToTermux -> {
-                val markDeployed = action == TermuxAction.INSTALL_AND_START ||
-                    action == TermuxAction.INSTALL_ONLY
-                val markExternal = action == TermuxAction.ENABLE_EXTERNAL_APPS
-                if (markExternal) settingsRepo.externalAppsSetupDone = true
-                _uiState.update {
-                    it.copy(
-                        lastDispatchedCommand = result.command,
-                        externalAppsSetupDone = it.externalAppsSetupDone || markExternal,
-                        deploying = it.deploying || markDeployed,
-                        deployStartedAt = if (markDeployed && !it.deploying) {
-                            System.currentTimeMillis()
-                        } else {
-                            it.deployStartedAt
-                        },
-                        snackbarMessage = when (action) {
-                            TermuxAction.INSTALL_AND_START ->
-                                "已派发「${action.title}」（已派发未回话），请在 Termux 查看进度，完成后状态会自动变绿"
-                            TermuxAction.START_SERVICE ->
-                                "已派发「${action.title}」（已派发未回话），正在等待端口 ${settings.port} 就绪…"
-                            TermuxAction.STOP_SERVICE ->
-                                "已派发「${action.title}」（已派发未回话），正在确认端口 ${settings.port} 停止…"
-                            TermuxAction.ACQUIRE_WAKELOCK ->
-                                "已派发「${action.title}」（已派发未回话）；唤醒锁不能防杀后台，请同时在「电池 → 本 App/Termux」里设为「无限制」"
-                            else -> "已派发「${action.title}」（已派发未回话）"
-                        }
-                    )
-                }
-                when (action) {
-                    TermuxAction.STOP_SERVICE,
-                    TermuxAction.START_SERVICE,
-                    TermuxAction.ACQUIRE_WAKELOCK -> {
-                        monitorActionDispatch(action, settings, dispatchMarker)
-                    }
-                    TermuxAction.INSTALL_AND_START -> {
-                        viewModelScope.launch {
-                            delay(2500L)
-                            refreshServiceStatus(silent = true)
-                        }
-                    }
-                    else -> Unit
-                }
+    private suspend fun reconcileDeployment(id: String) {
+        val settings = _uiState.value.settings.copy(port = settingsRepo.deploymentPort)
+        val signal = settingsRepo.deploymentSignal
+        val started = signal == "started"
+        val exit = signal.toIntOrNull()
+        val manual = id.startsWith("manual-")
+        val failed = exit != null && exit != 0
+        val canCheckHealth = if (manual) foreground && started else started || exit == 0
+        val online = !failed && canCheckHealth && apiClient.probeHealth(settings)
+        if (settingsRepo.deploymentId != id || settingsRepo.deploymentSignal != signal) return
+        if (online || failed) {
+            val firstDeployment = !settingsRepo.deploySucceeded && !settingsRepo.hasDeployed
+            settingsRepo.endDeployment(online, online && firstDeployment && OverlayService.isRunning)
+            OverlayState.deployStartedAt = 0L
+            _uiState.update { it.copy(deploying = false,
+                awaitingConfirmation = false, offerConfiguration = false,
+                deployMessage = if (failed) "部署未完成。请在 Termux 查看错误输出，再重新部署。" else "") }
+        } else {
+            val elapsed = System.currentTimeMillis() - settingsRepo.deploymentTime
+            val unconfirmed = when {
+                manual || started -> elapsed > 30 * 60_000L
+                else -> elapsed > ACTION_DISPATCH_TIMEOUT_MS
             }
-
-            is TermuxDispatchResult.FallbackCopied -> {
-                val markDeployed = action == TermuxAction.INSTALL_AND_START ||
-                    action == TermuxAction.INSTALL_ONLY
-                val markExternal = action == TermuxAction.ENABLE_EXTERNAL_APPS ||
-                    result.command.contains("allow-external-apps")
-                if (markExternal) settingsRepo.externalAppsSetupDone = true
-                val a11yHint = if (AutomationController.isServiceEnabled(ctx) &&
-                    !AutomationController.isServiceConnected()
-                ) {
-                    "（注：无障碍开关是开的，但服务没连上——去系统设置里关掉再打开一次，或重启手机）"
-                } else {
-                    ""
-                }
-                _uiState.update {
-                    it.copy(
-                        lastDispatchedCommand = result.command,
-                        externalAppsSetupDone = it.externalAppsSetupDone || markExternal,
-                        deploying = it.deploying || markDeployed,
-                        deployStartedAt = if (markDeployed && !it.deploying) {
-                            System.currentTimeMillis()
-                        } else {
-                            it.deployStartedAt
-                        },
-                        snackbarMessage = result.reason + a11yHint,
-                        showPasteDialog = true,
-                        pasteDialogCommand = result.command
-                    )
-                }
+            _uiState.update {
+                it.copy(awaitingConfirmation = unconfirmed,
+                    offerConfiguration = unconfirmed && !manual && signal.isEmpty(),
+                    deployMessage = if (unconfirmed) DEPLOY_UNCONFIRMED else if (started) "正在等待 Termux 部署，请查看原会话的进度。" else it.deployMessage)
             }
         }
+    }
+
+    fun continueAfterDependencyWarning() {
+        val state = _uiState.value
+        if (state.dependencyFailures >= 3 && state.dependencyCommand.isNotEmpty()) {
+            executeTermuxActionInternal(TermuxAction.INSTALL_AND_START, skipVpnCheck = true, allowMissingDependencies = true)
+        }
+    }
+
+    fun confirmDeployEnded() {
+        if (!_uiState.value.awaitingConfirmation) return
+        settingsRepo.endDeployment(false)
+        OverlayState.deployStartedAt = 0L
+        _uiState.update { it.copy(deploying = false, awaitingConfirmation = false, deployMessage = "") }
     }
 
     private fun monitorActionDispatch(
@@ -653,6 +657,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dispatchMarker: String
     ) {
         actionMonitorJob?.cancel()
+        stoppingPort = settings.port.takeIf { action == TermuxAction.STOP_SERVICE }
         actionMonitorJob = viewModelScope.launch {
             val deadline = System.currentTimeMillis() + ACTION_DISPATCH_TIMEOUT_MS
             while (isActive && System.currentTimeMillis() < deadline) {
@@ -669,7 +674,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             return@launch
                         }
                         val status = apiClient.fetchServiceStatus(settings)
-                        if (status.online) {
+                        if (status.online && settingsRepo.deploymentId.isEmpty()) {
                             if (!_uiState.value.service.online) {
                                 LogCollector.append("[部署] verified online port=${settings.port}")
                             }
@@ -683,7 +688,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     hasDeployed = true,
                                     deploySucceeded = true,
                                     deploying = false,
-                                    deployStartedAt = 0L,
                                     snackbarMessage = "反代服务已启动（端口 ${settings.port} 在线）"
                                 )
                             }
@@ -702,7 +706,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             return@launch
                         }
                         val status = apiClient.fetchServiceStatus(settings)
-                        if (!status.online) {
+                        val released = withContext(Dispatchers.IO) {
+                            try {
+                                java.net.Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", settings.port), 800) }
+                                false
+                            } catch (_: java.net.ConnectException) { true }
+                            catch (_: java.io.IOException) { false }
+                        }
+                        if (!status.online && released && recentLog.contains("[停服] 停止命令已执行完成")) {
                             LogCollector.append("[停服] 端口 ${settings.port} 已停止监听")
                             _uiState.update {
                                 it.copy(
@@ -746,49 +757,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             LogCollector.append("[派发] 超时无回话：action=${action.name} timeoutMs=$ACTION_DISPATCH_TIMEOUT_MS（未自动重发）")
             _uiState.update {
                 it.copy(
-                    snackbarMessage = "「${action.title}」超时无回话（超过 ${ACTION_DISPATCH_TIMEOUT_MS / 1000} 秒未收到响应，已停止等待且未自动重发）"
+                    snackbarMessage = if (action == TermuxAction.STOP_SERVICE) STOP_FAILED else "「${action.title}」超时无回话，请检查 Termux。"
                 )
             }
         }
+        val monitor = actionMonitorJob
+        monitor?.invokeOnCompletion { if (actionMonitorJob === monitor) stoppingPort = null }
     }
 
-    fun runManualFallback(action: TermuxAction) {
-        val ctx = getApplication<Application>()
-        // 只复制命令，不自动跳 Termux：先把步骤给用户看清楚，再由用户点按钮跳转
-        val cmd = TermuxBridge.buildCommand(action, _uiState.value.settings)
-        TermuxBridge.copyToClipboard(ctx, action.title, cmd)
-        val markDeployed = action == TermuxAction.INSTALL_AND_START ||
-            action == TermuxAction.INSTALL_ONLY
-        val markDeploying = action == TermuxAction.INSTALL_AND_START
-        val markExternal = action == TermuxAction.INSTALL_AND_START ||
-            action == TermuxAction.ENABLE_EXTERNAL_APPS
-        // 只复制命令同样不算部署成功
-        if (markExternal) settingsRepo.externalAppsSetupDone = true
-        _uiState.update {
-            it.copy(
-                lastDispatchedCommand = cmd,
-                externalAppsSetupDone = it.externalAppsSetupDone || markExternal,
-                deploying = it.deploying || markDeploying,
-                deployError = if (markDeployed) null else it.deployError,
-                deployStartedAt = if (markDeploying && !it.deploying) {
-                    System.currentTimeMillis()
-                } else {
-                    it.deployStartedAt
-                },
-                snackbarMessage = "命令已复制",
-                showPasteDialog = true,
-                pasteDialogCommand = cmd
-            )
+    fun copyActionCommand(action: TermuxAction) {
+        val deploy = action == TermuxAction.INSTALL_AND_START
+        if (_uiState.value.checkingTermux || (deploy && settingsRepo.deploymentId.isNotEmpty())) {
+            showMessage("请先确认原部署请求已结束或取消。")
+            return
+        }
+        val settings = _uiState.value.settings
+        if (deploy) _uiState.update { it.copy(checkingTermux = true, offerConfiguration = false) }
+        viewModelScope.launch {
+            if (deploy && !apiClient.probeHealth(settings) && settingsRepo.deploymentId.isEmpty()) {
+                settingsRepo.beginDeployment("manual-${java.util.UUID.randomUUID()}", settings.port)
+                _uiState.update { it.copy(deploying = true,
+                    deployMessage = "正在等待 Termux 部署，请查看原会话的进度。") }
+            }
+            val command = TermuxBridge.buildCommand(action, settings)
+            TermuxBridge.copyToClipboard(getApplication(), action.title, command)
+            _uiState.update { it.copy(checkingTermux = false, showPasteDialog = true,
+                pasteDialogCommand = command, snackbarMessage = "命令已复制。") }
         }
     }
 
     /** 用户看完步骤后，主动点按钮才跳转到 Termux。 */
     fun openTermuxForPaste() {
-        TermuxBridge.openTermux(getApplication())
+        val opened = TermuxBridge.openTermux(getApplication())
         _uiState.update {
             it.copy(
                 showPasteDialog = false,
-                snackbarMessage = "Termux 已打开：长按屏幕 → 点「粘贴」→ 按回车"
+                snackbarMessage = if (opened) "命令已复制。请在 Termux 粘贴并回车执行。" else "请手动打开 Termux。"
             )
         }
     }
@@ -802,18 +806,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (cmd.isBlank()) return
         TermuxBridge.copyToClipboard(getApplication(), "部署命令", cmd)
         _uiState.update { it.copy(snackbarMessage = "命令已重新复制") }
-    }
-
-    fun copyActionCommand(action: TermuxAction) {
-        val ctx = getApplication<Application>()
-        val cmd = TermuxBridge.buildCommand(action, _uiState.value.settings)
-        TermuxBridge.copyToClipboard(ctx, action.title, cmd)
-        _uiState.update {
-            it.copy(
-                lastDispatchedCommand = cmd,
-                snackbarMessage = "已复制「${action.title}」命令到剪贴板"
-            )
-        }
     }
 
     fun copyText(label: String, text: String) {
@@ -879,7 +871,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(quotaChecking = true) }
             val currentSettings = _uiState.value.settings
             val status = apiClient.fetchServiceStatus(currentSettings)
-            if (status.online) {
+            if (!status.online && currentSettings.port == stoppingPort) {
+                _uiState.update { it.copy(quotaChecking = false) }
+                return@launch
+            }
+            if (status.online && settingsRepo.deploymentId.isEmpty()) {
                 settingsRepo.hasDeployed = true
                 settingsRepo.deploySucceeded = true
                 OverlayState.deployStartedAt = 0L
@@ -898,10 +894,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     service = status,
                     quotaChecking = false,
-                    hasDeployed = it.hasDeployed || status.online,
-                    deploySucceeded = it.deploySucceeded || status.online,
-                    deploying = if (status.online) false else it.deploying,
-                    deployStartedAt = if (status.online) 0L else it.deployStartedAt,
+                    hasDeployed = settingsRepo.hasDeployed,
+                    deploySucceeded = settingsRepo.deploySucceeded,
                     snackbarMessage = msg ?: it.snackbarMessage
                 )
             }
@@ -1204,20 +1198,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 "install" -> {
-                    val r = TermuxBridge.runInTermux(
-                        ctx, TermuxAction.INSTALL_AND_START, settings, true
-                    )
-                    "已触发一键安装：${describeResult(r)}"
+                    withContext(Dispatchers.Main) { executeTermuxAction(TermuxAction.INSTALL_AND_START) }
+                    "请在反代页确认本次部署状态。"
                 }
                 "start" -> {
                     val r = TermuxBridge.runInTermux(
-                        ctx, TermuxAction.START_SERVICE, settings, false
+                        ctx, TermuxAction.START_SERVICE, settings
                     )
                     "已触发启动：${describeResult(r)}"
                 }
                 "stop" -> {
                     val r = TermuxBridge.runInTermux(
-                        ctx, TermuxAction.STOP_SERVICE, settings, true
+                        ctx, TermuxAction.STOP_SERVICE, settings
                     )
                     "已触发停止：${describeResult(r)}"
                 }
@@ -1242,9 +1234,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     private fun describeResult(result: TermuxDispatchResult): String = when (result) {
-        is TermuxDispatchResult.SentToTermux -> "已派发未回话（已向 Termux 发送后台指令，不保证已完成，请稍后用 get_status 确认）"
-        is TermuxDispatchResult.AutomatedByAccessibility -> "已派发未回话（已交由自动操控粘贴执行，请稍后用 get_status 确认）"
-        is TermuxDispatchResult.FallbackCopied -> "执行失败（后台派发不可用，已复制命令并打开 Termux，需用户手动粘贴回车）"
+        TermuxDispatchResult.SentToTermux -> "已派发未回话（已向 Termux 发送后台指令，不保证已完成，请稍后用 get_status 确认）"
+        TermuxDispatchResult.DispatchFailed -> "发送失败，请检查 Termux 授权和外部调用。"
     }
 
     private suspend fun buildStatusText(): String {
@@ -1263,7 +1254,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 appendLine("Termux 已安装：${env.termuxInstalled}")
                 appendLine("Termux 外部调用权限：${env.termuxRunCommandGranted}")
-                appendLine("自动操控（无障碍）：${env.accessibilityEnabled}")
                 appendLine("是否安装过：${_uiState.value.hasDeployed}")
             }
             appendLine("代理设置：${settings.proxyUrl.ifBlank { "未设置" }}")

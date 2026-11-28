@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
-import com.aistudio.proxyhelper.automation.AutomationController
 import com.aistudio.proxyhelper.data.EnvironmentStatus
 import com.aistudio.proxyhelper.data.PublicNetworkRisk
 import com.aistudio.proxyhelper.termux.TermuxBridge
@@ -55,7 +54,6 @@ object EnvironmentChecker {
             termuxInstalled = termuxInstalled,
             termuxVersionName = termuxVersion,
             termuxRunCommandGranted = runCmdGranted,
-            accessibilityEnabled = AutomationController.isServiceEnabled(context),
             firefoxInstalled = detectedFirefoxPkg != null,
             firefoxPackage = detectedFirefoxPkg,
             edgeInstalled = detectedEdgePkg != null,
@@ -102,7 +100,7 @@ object EnvironmentChecker {
 
     /**
      * 打开「显示在其他应用上层」（悬浮窗）授权页。
-     * 加 FLAG_ACTIVITY_CLEAR_TASK 避免系统复用之前停留在「无障碍」等旧页面的设置任务栈。
+     * 清除设置任务栈，以免停留在旧页面。
      */
     fun openOverlayPermissionSettings(context: Context): Boolean {
         val pkg = context.packageName

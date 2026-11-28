@@ -22,7 +22,6 @@ data class EnvironmentStatus(
     val termuxInstalled: Boolean = false,
     val termuxVersionName: String? = null,
     val termuxRunCommandGranted: Boolean = false,
-    val accessibilityEnabled: Boolean = false,
     val firefoxInstalled: Boolean = false,
     val firefoxPackage: String? = null,
     val edgeInstalled: Boolean = false,
@@ -161,7 +160,7 @@ enum class TermuxAction(
     val runInBackground: Boolean = false
 ) {
     INSTALL_AND_START(
-        title = "半自动搭建并启动",
+        title = "一键部署反代",
         subtitle = "自动安装 Git/Python/uv/Go/Zig、编译本地 WAA 签名引擎并启动反代服务"
     ),
     INSTALL_ONLY(

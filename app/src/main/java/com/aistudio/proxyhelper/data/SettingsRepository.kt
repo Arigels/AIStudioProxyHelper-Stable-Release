@@ -47,12 +47,44 @@ class SettingsRepository(context: Context) {
             prefs.edit().putBoolean(KEY_HAS_DEPLOYED, value).apply()
         }
 
-    /** 用户是否已执行过「开启 Termux 一键调用」的一次性设置。 */
-    var externalAppsSetupDone: Boolean
-        get() = prefs.getBoolean(KEY_EXTERNAL_APPS_DONE, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_EXTERNAL_APPS_DONE, value).apply()
+    val deploymentId: String get() = prefs.getString("deployment_id", "").orEmpty()
+    val deploymentPort: Int get() = prefs.getInt("deployment_port", 0)
+    val deploymentTime: Long get() = prefs.getLong("deployment_time", 0L)
+    val deploymentNotice: Boolean get() = prefs.getBoolean("deployment_notice", false)
+    val deploymentSignal: String get() = prefs.getString("deployment_signal", "").orEmpty()
+
+    fun recordDeploymentSignal(id: String, signal: String) {
+        if (id.isEmpty() || deploymentId != id) return
+        if (signal == "started" && deploymentSignal.isNotEmpty()) return
+        if (signal == "started" || signal.toIntOrNull() != null) {
+            prefs.edit().putString("deployment_signal", signal).apply()
         }
+    }
+
+    fun beginDeployment(id: String, port: Int) {
+        prefs.edit().putString("deployment_id", id).putInt("deployment_port", port).remove("deployment_signal")
+            .putLong("deployment_time", System.currentTimeMillis()).apply()
+    }
+
+    fun endDeployment(completed: Boolean, notify: Boolean = false) {
+        val edit = prefs.edit().remove("deployment_id").remove("deployment_time")
+            .remove("deployment_port").remove("deployment_signal")
+        if (completed) {
+            edit.putBoolean(KEY_HAS_DEPLOYED, true).putBoolean(KEY_DEPLOY_SUCCEEDED, true)
+            edit.putBoolean("deployment_notice", notify).remove("deployment_notice_shown")
+        }
+        edit.apply()
+    }
+
+    fun markDeploymentNoticeShown(): Boolean {
+        if (!deploymentNotice || prefs.getBoolean("deployment_notice_shown", false)) return false
+        prefs.edit().putBoolean("deployment_notice_shown", true).apply()
+        return true
+    }
+
+    fun dismissDeploymentNotice() {
+        prefs.edit().remove("deployment_notice").apply()
+    }
 
     /** AI 助手使用的接口地址（OpenAI 兼容）。 */
     var agentBaseUrl: String
@@ -147,7 +179,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_REPO_URL = "repo_url"
         private const val KEY_API_TEST_KEY = "api_test_key"
         private const val KEY_HAS_DEPLOYED = "has_deployed"
-        private const val KEY_EXTERNAL_APPS_DONE = "external_apps_done"
         private const val KEY_AGENT_BASE_URL = "agent_base_url"
         private const val KEY_AGENT_API_KEY = "agent_api_key"
         private const val KEY_AGENT_MODEL = "agent_model"

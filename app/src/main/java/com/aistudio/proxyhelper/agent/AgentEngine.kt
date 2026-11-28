@@ -342,7 +342,7 @@ class AgentEngine {
             TAVERN_PROMPT.replace("{BASE}", baseUrl)
 
         private val DIAGNOSE_PROMPT = """
-你是「AI Studio 反代助手」悬浮窗里的报错分析助手。用户遇到问题点了悬浮窗上的「报错」按钮，下面会提供最近的后台命令日志、当前屏幕文字和当前反代状态。
+用户点击悬浮窗的「报错」按钮后，你将收到最近的命令日志和当前服务状态。请帮助用户诊断。
 
 【本机反代地址】{BASE}
 
@@ -372,7 +372,7 @@ ACTION: 工具名
 ARGS: 参数（没有参数就写空）
 
 可用工具：
-1. get_status —— 查看 App/服务/环境当前状态（是否在线、端口、账号数、模型数、Termux 是否安装、自动操控权限是否开启等）
+1. get_status —— 查看服务是否在线、端口、账号数和 Termux 调用权限。
 2. get_log —— 读取 Termux 最近一次命令的输出日志（可能为空）
 3. run —— 在 Termux 执行一条 shell 命令，ARGS 为命令本身。命令输出会回传，稍后可用 get_log 读取
 4. install —— 重新安装并启动反代服务（会重新拉取依赖与编译，耗时较长）
@@ -384,7 +384,7 @@ ARGS: 参数（没有参数就写空）
 
 【从零搭建的标准流程（用户说“帮我从零搭建/我还没弄好”时照做）】
 1) get_status 查看当前状态
-2) 如果 Termux 未安装或无障碍未开启：直接 finish，告诉用户先去完成 App 首页的「首次准备」，不要瞎试
+2) 若 Termux 未安装或调用权限不足，请提示用户回到反代页完成首次准备。
 3) 如果服务不在线：ACTION: install
 4) 然后 ACTION: wait，ARGS: 60，再用 get_status 检查；最多重复 8 次
 5) 服务在线后，finish 并告诉用户下一步（去账号页导入 Cookie）

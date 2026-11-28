@@ -1,5 +1,9 @@
 package com.aistudio.proxyhelper.net
 
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.aistudio.proxyhelper.data.SettingsRepository
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -24,13 +28,21 @@ object LogCollector {
     private var serverSocket: ServerSocket? = null
     private var thread: Thread? = null
     private val lines = Collections.synchronizedList(ArrayList<String>())
+    private val termuxLines = ArrayDeque<String>()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var probeReport: Pair<String, String>? = null
+
+    fun environmentReport(id: String): String? = probeReport?.takeIf { it.first == id }?.second
 
     @Volatile
     var lastError: String? = null
         private set
 
-    fun start() {
+    @Synchronized
+    fun start(context: Context) {
         if (thread?.isAlive == true) return
+        val repository = SettingsRepository(context.applicationContext)
         thread = Thread {
             try {
                 val socket = ServerSocket(PORT, 8, InetAddress.getByName("127.0.0.1"))
@@ -42,7 +54,7 @@ object LogCollector {
                     } catch (_: Exception) {
                         break
                     }
-                    Thread { handle(client) }.start()
+                    Thread { handle(client, repository) }.start()
                 }
             } catch (e: Exception) {
                 lastError = e.message
@@ -66,8 +78,13 @@ object LogCollector {
     }
 
     fun clear() {
-        synchronized(lines) { lines.clear() }
+        synchronized(lines) {
+            lines.clear()
+            termuxLines.clear()
+        }
     }
+
+    fun getTermuxLog(): String = synchronized(lines) { termuxLines.takeLast(120).joinToString("\n") }
 
     fun getLog(maxLines: Int = 120): String {
         synchronized(lines) {
@@ -76,7 +93,7 @@ object LogCollector {
         }
     }
 
-    private fun handle(client: Socket) {
+    private fun handle(client: Socket, repository: SettingsRepository) {
         client.use { socket ->
             try {
                 socket.soTimeout = 4000
@@ -106,8 +123,20 @@ object LogCollector {
                     String(buf, 0, read, Charsets.UTF_8)
                 } else ""
 
-                if (isPost) {
-                    append(body)
+                val path = requestLine.substringAfter(' ').substringBefore(' ')
+                when {
+                    isPost && path.startsWith("/probe/") -> probeReport = path.removePrefix("/probe/") to body
+                    isPost && path.startsWith("/deploy/") -> {
+                        val id = path.removePrefix("/deploy/")
+                        mainHandler.post { repository.recordDeploymentSignal(id, body.trim()) }
+                    }
+                    isPost && path == "/log" -> synchronized(lines) {
+                        append(body)
+                        for (line in body.lineSequence().filter { it.isNotBlank() }) {
+                            termuxLines.addLast(line)
+                            if (termuxLines.size > 120) termuxLines.removeFirst()
+                        }
+                    }
                 }
 
                 val payload = if (isPost) "OK" else getLog()

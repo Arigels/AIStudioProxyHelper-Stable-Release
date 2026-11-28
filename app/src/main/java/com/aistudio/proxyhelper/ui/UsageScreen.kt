@@ -24,7 +24,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.HorizontalDivider
@@ -131,14 +130,11 @@ fun UsageScreen(
             ConnectClientContent(uiState)
         }
 
-        // ── ⑤ 无障碍详细教程（默认收起）──
-        AccessibilityHelpCard()
-
         // ── ⑥ 常见问题（默认收起）──
         UsageCollapsibleCard(title = "常见问题") {
             FaqItem(
-                q = "点半自动部署没反应？",
-                a = "多半是没装 Termux：回「反代」页，按「首次准备」卡片下载并安装 64 位 Termux（勿用 Play 商店旧版）。"
+                q = "一键部署后在哪里看进度？",
+                a = "请在 Termux 的部署会话查看。部署结束后返回反代助手。"
             )
             FaqItem(
                 q = "服务一直显示未运行？",
@@ -277,54 +273,6 @@ private fun UsageCollapsibleCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     content = content
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccessibilityHelpCard() {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-
-    ElevatedCard(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp)
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Info,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "无障碍打不开？详细教程",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "「已限制设置」怎么解除、各品牌路径、开了又自动关怎么办",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = null
-                )
-            }
-            AnimatedVisibility(visible = expanded) {
-                Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
-                    AccessibilityGuideBody()
-                }
             }
         }
     }

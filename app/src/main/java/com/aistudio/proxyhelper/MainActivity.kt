@@ -74,9 +74,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.aistudio.proxyhelper.automation.AutomationController
 import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
+import com.aistudio.proxyhelper.overlay.OverlayState
 import com.aistudio.proxyhelper.net.LogCollector
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.overlay.OverlayService
@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
     private val appViewModel: MainViewModel by lazy {
         ViewModelProvider(this)[MainViewModel::class.java]
     }
+    private var deployRequested by mutableStateOf(false)
     private var requestedTab by mutableStateOf<Int?>(null)
 
     /** 悬浮窗请求「打开账号页并读取剪贴板」的次数；每 +1 触发一次，读完由界面回调清零 */
@@ -106,7 +107,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        LogCollector.start()
+        LogCollector.start(applicationContext)
         enableEdgeToEdge()
         handleLaunchIntent(intent)
         // 返回键双击退出：首次按下只提示，两秒内再按一次才退出；页面内弹窗、抽屉等自行消费返回的组件优先处理，不受影响
@@ -127,11 +128,23 @@ class MainActivity : ComponentActivity() {
                     viewModel = appViewModel,
                     requestedTab = requestedTab,
                     onTabHandled = { requestedTab = null },
+                    deployRequested = deployRequested,
+                    onDeployHandled = { deployRequested = false },
                     accountsPasteRequest = accountsPasteRequest,
                     onAccountsPasteHandled = { accountsPasteRequest = 0 }
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        appViewModel.foreground = true
+    }
+
+    override fun onPause() {
+        appViewModel.foreground = false
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -140,7 +153,7 @@ class MainActivity : ComponentActivity() {
         handleLaunchIntent(intent)
     }
 
-    /** 悬浮窗带过来的动作：切到账号页 / 直接开始半自动部署 / 启动反代 */
+    /** 消费悬浮窗的一次性页面或部署请求。 */
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
         val tab = intent.getIntExtra(EXTRA_TAB, -1)
@@ -153,9 +166,11 @@ class MainActivity : ComponentActivity() {
             requestedTab = 1
             accountsPasteRequest += 1
         }
-        if (intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false)) {
+        if (intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested) {
+            OverlayState.deployRequested = false
             intent.removeExtra(EXTRA_DEPLOY_NOW)
-            appViewModel.startDeployFromOverlay()
+            requestedTab = 0
+            deployRequested = true
         }
         if (intent.getBooleanExtra(EXTRA_START_SERVICE, false)) {
             intent.removeExtra(EXTRA_START_SERVICE)
@@ -187,6 +202,8 @@ fun AIStudioProxyApp(
     viewModel: MainViewModel = viewModel(),
     requestedTab: Int? = null,
     onTabHandled: () -> Unit = {},
+    deployRequested: Boolean = false,
+    onDeployHandled: () -> Unit = {},
     accountsPasteRequest: Int = 0,
     onAccountsPasteHandled: () -> Unit = {}
 ) {
@@ -230,15 +247,31 @@ fun AIStudioProxyApp(
         )
     }
 
+    var permissionDenied by rememberSaveable { mutableStateOf(false) }
+    val permissionHint = "Termux 调用权限未授予，请在系统的反代助手应用权限中授权后返回。"
     val termuxPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         viewModel.refreshEnvironment()
-        if (granted) {
-            viewModel.showMessage("已获得 Termux 调用权限！如首次使用请再点一次「开启 Termux 一键调用」")
-        } else {
-            viewModel.showMessage("未授予 Termux 调用权限，可稍后重试")
+        permissionDenied = !granted
+        if (!granted) Toast.makeText(context, permissionHint, Toast.LENGTH_LONG).show()
+    }
+
+    val requestTermuxPermission: () -> Unit = {
+        if (!uiState.environment.termuxInstalled) {
+            Toast.makeText(context, "请先下载并安装 Termux。", Toast.LENGTH_LONG).show()
+        } else if (!uiState.environment.termuxRunCommandGranted && permissionDenied) {
+            if (!com.aistudio.proxyhelper.data.BrandGuide.openPermissionEditor(context)) {
+                Toast.makeText(context, permissionHint, Toast.LENGTH_LONG).show()
+            }
+        } else if (!uiState.environment.termuxRunCommandGranted) {
+            runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
+                .onFailure { viewModel.showMessage("Termux 调用权限未授予，请在系统的反代助手应用权限中授权后返回。") }
         }
+    }
+    val openOrDownloadTermux: () -> Unit = {
+        if (uiState.environment.termuxInstalled) TermuxBridge.openTermux(context)
+        else TermuxBridge.downloadTermux(context)
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -246,6 +279,19 @@ fun AIStudioProxyApp(
     var showDisclaimer by remember { mutableStateOf(!prefs.disclaimerAccepted) }
     var showWizard by remember {
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)
+    }
+
+    LaunchedEffect(deployRequested, showWizard, showDisclaimer) {
+        if (deployRequested && !showWizard && !showDisclaimer) {
+            onDeployHandled()
+            viewModel.refreshEnvironment()
+            val env = viewModel.uiState.value.environment
+            when {
+                !env.termuxInstalled -> TermuxBridge.downloadTermux(context)
+                !env.termuxRunCommandGranted -> requestTermuxPermission()
+                else -> viewModel.startDeployFromOverlay()
+            }
+        }
     }
 
     // 从 Termux / 系统设置返回时先同步悬浮窗，再刷新 UI 状态，确保按钮立刻变成「开启/关闭」
@@ -309,32 +355,23 @@ fun AIStudioProxyApp(
             onDismissRequest = { viewModel.dismissPasteDialog() },
             title = { Text("命令已复制，准备去 Termux 粘贴") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("命令已经在剪贴板里了，进 Termux 后按三步操作：")
-                    Text("1. 长按 Termux 屏幕空白处")
-                    Text("2. 在弹出的菜单里点「粘贴」")
-                    Text("3. 按键盘上的回车键执行")
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("命令已复制。请在 Termux 粘贴并回车执行。")
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Text(
-                            text = uiState.pasteDialogCommand.take(180) +
-                                if (uiState.pasteDialogCommand.length > 180) "…" else "",
+                            text = uiState.pasteDialogCommand,
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(8.dp)
                         )
                     }
-                    Text(
-                        "装完之后回到本 App 点「刷新状态」，服务在跑就说明成功了。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             },
             confirmButton = {
                 Button(onClick = { viewModel.openTermuxForPaste() }) {
-                    Text("打开 Termux 去粘贴")
+                    Text("打开 Termux")
                 }
             },
             dismissButton = {
@@ -501,9 +538,10 @@ fun AIStudioProxyApp(
                     0 -> SetupScreen(
                         uiState = uiState,
                         tutorialDone = tutorialDone,
-                        onRequestTermuxPermission = {
-                            termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND)
-                        },
+                        onRequestTermuxPermission = requestTermuxPermission,
+                        onOpenTermux = openOrDownloadTermux,
+                        onEndDeploy = viewModel::confirmDeployEnded,
+                        onContinueAfterWarning = viewModel::continueAfterDependencyWarning,
                         onRefreshStatus = { viewModel.refreshServiceStatus(silent = false) },
                         onSaveSettings = viewModel::saveSettings,
                         onExecuteAction = viewModel::executeTermuxAction,
@@ -592,9 +630,9 @@ fun AIStudioProxyApp(
                     viewModel.showMessage("打不开悬浮窗授权页，请在系统设置里手动找「显示在其他应用上层」")
                 }
             },
-            onOpenA11y = {
-                AutomationController.openAccessibilitySettings(context)
-            }
+            environment = uiState.environment,
+            onRequestPermission = requestTermuxPermission,
+            onOpenTermux = openOrDownloadTermux
         )
     }
 }

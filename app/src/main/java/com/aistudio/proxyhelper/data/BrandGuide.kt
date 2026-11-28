@@ -1,6 +1,5 @@
 package com.aistudio.proxyhelper.data
 
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -17,7 +16,6 @@ object BrandGuide {
         val brandName: String,
         val restrictionPath: String,
         val overlayPath: String,
-        val a11yPath: String
     )
 
     fun current(): Info {
@@ -26,9 +24,8 @@ object BrandGuide {
             key.contains("xiaomi") || key.contains("redmi") || key.contains("poco") ->
                 Info(
                     brandName = "小米 / 红米（HyperOS / MIUI）",
-                    restrictionPath = "应用详情 → 权限 → 若出现「受限制的设置」点允许；或在无障碍开关弹窗里点小字「解除限制」",
+                    restrictionPath = "应用详情 → 权限 → 若出现「受限制的设置」点允许",
                     overlayPath = "设置 → 应用设置 → 应用管理 → 本 App → 权限管理 → 显示在其他应用上层",
-                    a11yPath = "设置 → 更多设置 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("oppo") || key.contains("oneplus") || key.contains("realme") ->
@@ -36,7 +33,6 @@ object BrandGuide {
                     brandName = "OPPO / 一加 / realme（ColorOS）",
                     restrictionPath = "应用详情 → 权限管理 → 右上角「⋮」→「解除所有授权限制」",
                     overlayPath = "设置 → 应用 → 应用管理 → 本 App → 权限管理 → 显示在其他应用上层",
-                    a11yPath = "设置 → 系统设置 → 无障碍 → 已下载的服务 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("vivo") || key.contains("iqoo") ->
@@ -44,7 +40,6 @@ object BrandGuide {
                     brandName = "vivo / iQOO（OriginOS）",
                     restrictionPath = "应用详情 → 权限 → 受限制的设置（或 i管家 → 权限管理 → 本 App）",
                     overlayPath = "设置 → 应用与权限 → 权限管理 → 本 App → 悬浮窗 / 显示在其他应用上层",
-                    a11yPath = "设置 → 快捷与辅助 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("honor") ->
@@ -52,7 +47,6 @@ object BrandGuide {
                     brandName = "荣耀（MagicOS）",
                     restrictionPath = "应用详情 → 权限 → 受限制的设置",
                     overlayPath = "设置 → 应用 → 应用管理 → 本 App → 权限 → 悬浮窗",
-                    a11yPath = "设置 → 辅助功能 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("huawei") ->
@@ -60,7 +54,6 @@ object BrandGuide {
                     brandName = "华为（EMUI / HarmonyOS）",
                     restrictionPath = "应用详情 → 权限 → 受限制的设置",
                     overlayPath = "设置 → 应用 → 应用管理 → 本 App → 权限 → 悬浮窗",
-                    a11yPath = "设置 → 辅助功能 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("samsung") ->
@@ -68,7 +61,6 @@ object BrandGuide {
                     brandName = "三星（One UI）",
                     restrictionPath = "应用详情 → 权限 → 特殊访问权限",
                     overlayPath = "设置 → 应用 → 本 App → 在其他应用上层显示",
-                    a11yPath = "设置 → 辅助功能 → 已安装的应用程序 → AI Studio 反代自动搭建助手"
                 )
 
             key.contains("meizu") ->
@@ -76,7 +68,6 @@ object BrandGuide {
                     brandName = "魅族（Flyme）",
                     restrictionPath = "应用详情 → 权限管理 → 受限制的设置",
                     overlayPath = "设置 → 应用管理 → 本 App → 权限 → 悬浮窗",
-                    a11yPath = "设置 → 辅助功能 → 无障碍 → 已下载的应用"
                 )
 
             key.contains("google") || key.contains("pixel") ->
@@ -84,7 +75,6 @@ object BrandGuide {
                     brandName = "原生 Android / Pixel",
                     restrictionPath = "应用详情 → 权限（通常没有额外限制，可直接授权）",
                     overlayPath = "设置 → 应用 → 特殊应用权限 → 显示在其他应用上层",
-                    a11yPath = "设置 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
 
             else ->
@@ -92,7 +82,6 @@ object BrandGuide {
                     brandName = "通用 Android",
                     restrictionPath = "应用详情 → 权限管理，若提示「受限制的设置」请允许；或看弹窗里的小字「解除限制」",
                     overlayPath = "设置 → 应用 → 特殊应用权限 → 显示在其他应用上层",
-                    a11yPath = "设置 → 无障碍 → 已下载的应用 → AI Studio 反代自动搭建助手"
                 )
         }
     }

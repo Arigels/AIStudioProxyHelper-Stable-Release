@@ -22,7 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import com.aistudio.proxyhelper.data.BrandGuide
+import com.aistudio.proxyhelper.data.EnvironmentStatus
 
 /**
  * 首次打开 App 时弹出的风险提示、免责声明与开源免费声明。
@@ -125,14 +125,13 @@ fun DisclaimerDialog(
     )
 }
 
-/**
- * 首次使用权限引导：提醒系统权限限制，并提供悬浮窗与无障碍（可选）授权入口。
- */
 @Composable
 fun PermissionWizardDialog(
     onDismiss: () -> Unit,
     onOpenOverlay: () -> Unit,
-    onOpenA11y: () -> Unit
+    environment: EnvironmentStatus,
+    onRequestPermission: () -> Unit,
+    onOpenTermux: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -147,10 +146,9 @@ fun PermissionWizardDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                val brand = BrandGuide.current()
                 Text(
-                    text = "已识别你的机型：${brand.brandName}。",
-                    style = MaterialTheme.typography.bodySmall
+                    text = "部署前请开启 VPN。VPN 请自行选择和下载。建议选择稳定、出口 IP 信誉良好且可正常访问 Google AI Studio 的节点，可优先尝试美国、日本或新加坡。",
+                    color = MaterialTheme.colorScheme.error
                 )
                 Surface(
                     color = Color(0xFFFFF4D6),
@@ -158,8 +156,7 @@ fun PermissionWizardDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "⚠️ 本 App 可能会被安卓手机限制权限。请注意权限无法开启时的系统提示，" +
-                            "按照系统的提示步骤解除限制后，再回来开启下面的权限。",
+                        text = "若系统限制权限，请按系统提示解除限制，再返回此处继续设置。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF8A6D00),
                         fontWeight = FontWeight.SemiBold,
@@ -169,16 +166,23 @@ fun PermissionWizardDialog(
                 WizardStep(
                     number = "①",
                     title = "允许显示悬浮窗",
-                    desc = brand.overlayPath + "\n授权后可在 Termux/酒馆上方显示状态，遇到报错可点悬浮窗「🩺 报错」让 AI 分析。",
+                    desc = "开启后可在 悬浮窗 中查看部署状态和排障提示。",
                     actionLabel = "去授权悬浮窗",
                     onAction = onOpenOverlay
                 )
                 WizardStep(
                     number = "②",
-                    title = "开启无障碍（可选）",
-                    desc = brand.a11yPath + "\n用于悬浮窗识别当前屏幕报错文字；不开也不影响部署和日常使用。",
-                    actionLabel = "去开启无障碍",
-                    onAction = onOpenA11y
+                    title = "授权 Termux 并启用外部调用",
+                    desc = "允许反代助手向 Termux 发送部署和管理命令。",
+                    actionLabel = if (environment.termuxRunCommandGranted) "已授权" else "授权 Termux",
+                    onAction = onRequestPermission
+                )
+                WizardStep(
+                    number = "③",
+                    title = "Termux",
+                    desc = if (environment.termuxInstalled) "首次打开时，请等待 Termux 初始化完成，再返回反代助手。" else "下载完成后请手动安装。",
+                    actionLabel = if (environment.termuxInstalled) "打开 Termux" else "下载 Termux",
+                    onAction = onOpenTermux
                 )
             }
         },

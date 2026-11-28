@@ -1,6 +1,5 @@
 package com.aistudio.proxyhelper.ui
 
-import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -9,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,12 +27,10 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Settings
@@ -42,7 +38,6 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,7 +54,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,15 +68,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.aistudio.proxyhelper.MainActivity
-import com.aistudio.proxyhelper.automation.AutomationController
-import com.aistudio.proxyhelper.data.ErrorCodeRules
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.network.NetworkVerdict
 import com.aistudio.proxyhelper.termux.TermuxBridge
-import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -90,6 +80,9 @@ fun SetupScreen(
     uiState: MainUiState,
     tutorialDone: Boolean,
     onRequestTermuxPermission: () -> Unit,
+    onOpenTermux: () -> Unit,
+    onEndDeploy: () -> Unit,
+    onContinueAfterWarning: () -> Unit,
     onRefreshStatus: () -> Unit,
     onSaveSettings: (ProxySettings) -> Unit,
     onExecuteAction: (TermuxAction) -> Unit,
@@ -107,19 +100,13 @@ fun SetupScreen(
 ) {
     val context = LocalContext.current
     val env = uiState.environment
-    var showTermuxDialog by remember { mutableStateOf(false) }
-    var showA11yHelpDialog by remember { mutableStateOf(false) }
-
-    fun openA11yWithHint() {
-        showA11yHelpDialog = true
-    }
-
     fun triggerAction(action: TermuxAction) {
-        if (!env.termuxInstalled) {
-            showTermuxDialog = true
-            return
+        when {
+            action == TermuxAction.STOP_SERVICE -> onExecuteAction(action)
+            !env.termuxInstalled -> onOpenTermux()
+            !env.termuxRunCommandGranted -> onRequestTermuxPermission()
+            else -> onExecuteAction(action)
         }
-        onExecuteAction(action)
     }
 
     Column(
@@ -140,12 +127,6 @@ fun SetupScreen(
             onOpenConsole = onOpenConsole
         )
 
-        // 1.2 无障碍关闭时的提示条，开启时整条不显示
-        if (!env.accessibilityEnabled) {
-            AccessibilityOffBanner(
-                onOpenAccessibilitySettings = { AutomationController.openAccessibilitySettings(context) }
-            )
-        }
 
         // 1.5 启动反代：只在「部署成功过、但现在没在运行」时出现，做成显眼的离线提醒
         if (tutorialDone && uiState.deploySucceeded && !uiState.service.online && uiState.statusLoaded) {
@@ -175,6 +156,10 @@ fun SetupScreen(
             onDeploy = { triggerAction(TermuxAction.INSTALL_AND_START) },
             onStop = { triggerAction(TermuxAction.STOP_SERVICE) },
             onUpdate = { triggerAction(TermuxAction.UPDATE_AND_REBUILD) },
+            onConfigure = { onExecuteAction(TermuxAction.ENABLE_EXTERNAL_APPS) },
+            onEndDeploy = onEndDeploy,
+            onContinueAfterWarning = onContinueAfterWarning,
+            onCopyText = onCopyText,
             onAiAssist = onAiAssist
         )
 
@@ -182,9 +167,8 @@ fun SetupScreen(
         PrerequisitesCard(
             uiState = uiState,
             onOpenOverlaySettings = onToggleOverlay,
-            onOpenAccessibilitySettings = { openA11yWithHint() },
-            onOpenFDroid = { TermuxBridge.openUrl(context, TermuxBridge.URL_TERMUX_FDROID) },
-            onOpenGitHub = { TermuxBridge.openUrl(context, TermuxBridge.URL_TERMUX_GITHUB) }
+            onRequestPermission = onRequestTermuxPermission,
+            onOpenTermux = onOpenTermux
         )
 
         // 5. 高级设置（默认折叠）
@@ -194,7 +178,6 @@ fun SetupScreen(
             onExecuteAction = onExecuteAction,
             onCopyActionCommand = onCopyActionCommand,
             onRequestTermuxPermission = onRequestTermuxPermission,
-            onOpenAccessibilitySettings = { openA11yWithHint() },
             onOpenTermuxBatterySettings = {
                 EnvironmentChecker.openTermuxAppDetails(context)
             },
@@ -206,40 +189,6 @@ fun SetupScreen(
         Spacer(modifier = Modifier.height(8.dp))
     }
 
-    if (showTermuxDialog) {
-        AlertDialog(
-            onDismissRequest = { showTermuxDialog = false },
-            title = { Text("先安装 Termux") },
-            text = {
-                Text(
-                    "反代服务需要在手机的 Termux 里运行。\n\n" +
-                        "请从 F-Droid 或 GitHub 下载 64 位安装包（文件名带 arm64-v8a），切勿使用 Google Play 商店旧版。装好后回到这里点半自动部署即可。"
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showTermuxDialog = false
-                    TermuxBridge.openUrl(context, TermuxBridge.URL_TERMUX_FDROID)
-                }) { Text("F-Droid 下载") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showTermuxDialog = false
-                    TermuxBridge.openUrl(context, TermuxBridge.URL_TERMUX_GITHUB)
-                }) { Text("GitHub 下载") }
-            }
-        )
-    }
-
-    if (showA11yHelpDialog) {
-        AccessibilityGuideDialog(
-            onDismiss = { showA11yHelpDialog = false },
-            onOpenSettings = {
-                showA11yHelpDialog = false
-                AutomationController.openAccessibilitySettings(context)
-            }
-        )
-    }
 }
 
 @Composable
@@ -282,34 +231,6 @@ private fun PublicProxySecurityBanner() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccessibilityOffBanner(onOpenAccessibilitySettings: () -> Unit) {
-    Surface(
-        color = Color(0xFFFEF3C7),
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = "无障碍服务未开启：App 无法自动向 Termux 发送命令，需要手动粘贴执行。",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFF8A6D00),
-                fontWeight = FontWeight.SemiBold
-            )
-            FilledTonalButton(
-                onClick = onOpenAccessibilitySettings,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("去开启无障碍", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -362,6 +283,10 @@ private fun PrimaryActionCard(
     onDeploy: () -> Unit,
     onStop: () -> Unit,
     onUpdate: () -> Unit,
+    onConfigure: () -> Unit,
+    onEndDeploy: () -> Unit,
+    onContinueAfterWarning: () -> Unit,
+    onCopyText: (String, String) -> Unit,
     onAiAssist: () -> Unit
 ) {
     val service = uiState.service
@@ -376,7 +301,7 @@ private fun PrimaryActionCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            uiState.deployError?.let { err ->
+            if (!service.online) uiState.deployError?.let { err ->
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(10.dp),
@@ -415,46 +340,6 @@ private fun PrimaryActionCard(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                val lastFinding = uiState.lastError
-                val lastErrorAt = uiState.lastErrorAt ?: 0L
-                if (lastFinding != null && lastErrorAt > 0L) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = ErrorCodeRules.formatSummaryLine(lastFinding, lastErrorAt),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(
-                            onClick = {
-                                val intent = Intent(context, MainActivity::class.java).apply {
-                                    putExtra(MainActivity.EXTRA_TAB, 2)
-                                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                }
-                                context.startActivity(intent)
-                            }
-                        ) {
-                            Text("去解疑页查看")
-                        }
-                    }
-                }
-                Text(
-                    text = "搭建已完成。下一步：去「账号」页导入 Cookie，然后复制上方本机地址填进酒馆（详细配置见「解疑」页）。不用时可点下方按钮停止服务以省电。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "停止反代的方式：\n" +
-                        "一、在本页点击「停止反代服务」，App 向 Termux 发送停止指令，端口释放后客户端连接断开。Termux 未开启后台调用权限时，该按钮改为复制命令：在 Termux 新建一个没有程序运行的窗口，粘贴并回车执行。\n" +
-                        "二、在 Termux 启动反代的窗口按 Ctrl+C，或输入 exit 回车；该窗口内的进程结束后，端口释放。\n" +
-                        "三、在系统设置中强制停止 Termux，Termux 内的全部进程一并结束，端口释放。\n" +
-                        "本 App 关闭后，反代服务仍在 Termux 中运行。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 Surface(
                     color = Color(0xFFE8F5E9),
                     shape = RoundedCornerShape(10.dp),
@@ -478,65 +363,7 @@ private fun PrimaryActionCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("停止反代服务")
                 }
-            } else if (uiState.deploying) {
-                var now by remember { mutableStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(uiState.deploying) {
-                    while (uiState.deploying) {
-                        now = System.currentTimeMillis()
-                        delay(1000L)
-                    }
-                }
-                val elapsedSec = ((now - uiState.deployStartedAt) / 1000L).coerceAtLeast(0L)
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "正在搭建反代服务…",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Text(
-                    text = "已用时 ${elapsedSec / 60} 分 ${elapsedSec % 60} 秒（一般需要 5~15 分钟）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "流程：安装依赖 → 克隆仓库 → 编译本地签名引擎。编译阶段长时间没有输出属于正常现象，请不要关闭 Termux。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (elapsedSec > 20 * 60) {
-                    Text(
-                        text = "⚠️ 已超过 20 分钟仍未启动，可能失败了：请打开 Termux 查看最后几行红色报错，或点「重新安装」。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { TermuxBridge.openTermux(context) },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("打开 Termux 看进度", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    TextButton(onClick = onDeploy) {
-                        Text("重新安装", maxLines = 1)
-                    }
-                }
-            } else if (deployed) {
+            } else if (deployed && !uiState.deploying) {
                 Text(
                     text = "维护与修复",
                     style = MaterialTheme.typography.titleSmall,
@@ -556,6 +383,7 @@ private fun PrimaryActionCard(
                 }
             } else {
                 Button(
+                    enabled = !uiState.checkingTermux && !uiState.deploying,
                     onClick = onDeploy,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -568,16 +396,29 @@ private fun PrimaryActionCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "半自动部署反代",
+                        text = "一键部署反代",
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
-                Text(
-                    text = "首次部署用（约 5~15 分钟）：会先提醒开 VPN，再复制命令并弹窗教你进 Termux 粘贴回车，自动装好依赖并启动服务。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (uiState.offerConfiguration && uiState.environment.termuxRunCommandGranted) {
+                    OutlinedButton(onClick = onConfigure) { Text("复制配置命令并打开 Termux") }
+                    Text("尚未确认 Termux 外部调用。需要补配时，请复制配置命令，在 Termux 粘贴并回车执行。返回反代助手后，点击「一键部署反代」。")
+                }
+                Text(uiState.deployMessage.ifBlank { "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。" })
+                if (uiState.dependencyCommand.isNotEmpty() && !uiState.deploying) {
+                    TextButton(onClick = { onCopyText("第 1 条命令", "pkg update -y && pkg upgrade -y") }) { Text("复制第 1 条") }
+                    TextButton(onClick = { onCopyText("第 2 条命令", uiState.dependencyCommand) }) { Text("复制第 2 条") }
+                    if (uiState.dependencyFailures >= 3) {
+                        TextButton(onClick = onContinueAfterWarning) { Text("仍然继续（可能安装失败）") }
+                    }
+                }
+                if (uiState.deploying) {
+                    OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
+                    if (uiState.awaitingConfirmation) {
+                        TextButton(onClick = onEndDeploy) { Text("已确认原请求结束，可以重试") }
+                    }
+                }
 
                 TextButton(
                     onClick = onAiAssist,
@@ -610,13 +451,12 @@ private fun hintForError(err: String, verdict: NetworkVerdict?): String = when {
 private fun PrerequisitesCard(
     uiState: MainUiState,
     onOpenOverlaySettings: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
-    onOpenFDroid: () -> Unit,
-    onOpenGitHub: () -> Unit
+    onRequestPermission: () -> Unit,
+    onOpenTermux: () -> Unit
 ) {
     val env = uiState.environment
     val canDrawOverlay = uiState.canDrawOverlays
-    val allDone = env.termuxInstalled && canDrawOverlay
+    val allDone = env.termuxInstalled && env.termuxRunCommandGranted && canDrawOverlay && uiState.deploySucceeded
     if (allDone) return
 
     ElevatedCard(
@@ -641,96 +481,20 @@ private fun PrerequisitesCard(
                 )
             }
 
-            // 1. Termux
-            if (!env.termuxInstalled) {
-                ChecklistRow(
-                    ok = false,
-                    title = "1. 安装 Termux",
-                    subtitle = "务必从 F-Droid 或 GitHub 下载 64 位版（arm64-v8a），勿用 Play 商店旧版"
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onOpenFDroid,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("F-Droid 下载", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenGitHub,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("GitHub 下载", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            } else {
-                ChecklistRow(
-                    ok = true,
-                    title = "1. Termux 已安装",
-                    subtitle = "版本 ${env.termuxVersionName ?: "已就绪"}"
-                )
-            }
-
-            // 2. 权限提醒 + 悬浮窗 + 无障碍（可选）
-            Surface(
-                color = Color(0xFFFFF4D6),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "⚠️ 本 App 可能会被安卓手机限制权限。请注意权限无法开启时的系统提示，" +
-                        "按照系统的提示步骤解除限制后，再回来开启下面的权限。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF8A6D00),
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
-
-            ChecklistRow(
-                ok = canDrawOverlay,
-                title = "2. 悬浮窗授权",
-                subtitle = if (canDrawOverlay) {
-                    "已允许「显示在其他应用上层」"
-                } else {
-                    "允许后可在 Termux 上方看到状态小窗，并用「🩺 报错」让 AI 分析错误"
-                }
-            )
+            val brand = com.aistudio.proxyhelper.data.BrandGuide.current()
+            Text("若系统限制权限，请按系统提示解除限制，再返回此处继续设置。")
+            Text("${brand.brandName} · ${brand.restrictionPath}", style = MaterialTheme.typography.bodySmall)
             if (!canDrawOverlay) {
-                FilledTonalButton(
-                    onClick = onOpenOverlaySettings,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("去授权悬浮窗")
-                }
+                Text(brand.overlayPath, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = onOpenOverlaySettings) { Text("去授权悬浮窗") }
             }
-
-            ChecklistRow(
-                ok = env.accessibilityEnabled,
-                title = "3. 无障碍（可选，用于悬浮窗读屏）",
-                subtitle = if (env.accessibilityEnabled) {
-                    "已开启：悬浮窗「🩺 报错」可直接读取屏幕上的报错文字"
-                } else {
-                    "不开也能正常部署和使用；开启后悬浮窗报错识别可顺带读取 Termux 屏幕文字"
-                }
-            )
-            if (!env.accessibilityEnabled) {
-                FilledTonalButton(
-                    onClick = onOpenAccessibilitySettings,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("去开启无障碍（可选）")
-                }
+            ChecklistRow(env.termuxRunCommandGranted, "授权 Termux 并启用外部调用", "允许反代助手向 Termux 发送部署和管理命令。")
+            if (!env.termuxRunCommandGranted && env.termuxInstalled) {
+                OutlinedButton(onClick = onRequestPermission) { Text("授权 Termux") }
             }
+            env.termuxVersionName?.let { Text("Termux $it", style = MaterialTheme.typography.bodySmall) }
+            Text(if (env.termuxInstalled) "首次打开时，请等待 Termux 初始化完成，再返回反代助手。" else "下载完成后请手动安装。")
+            OutlinedButton(onClick = onOpenTermux) { Text(if (env.termuxInstalled) "打开 Termux" else "下载 Termux") }
         }
     }
 }
@@ -742,7 +506,6 @@ private fun AdvancedSettingsCard(
     onExecuteAction: (TermuxAction) -> Unit,
     onCopyActionCommand: (TermuxAction) -> Unit,
     onRequestTermuxPermission: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit,
     onOpenTermuxBatterySettings: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit,
@@ -935,26 +698,13 @@ private fun AdvancedSettingsCard(
                         Text("设置安全密钥（管理密码 + API 密钥）", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                    OutlinedButton(
-                        onClick = onOpenAccessibilitySettings,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text(
-                            if (uiState.environment.accessibilityEnabled) {
-                                "自动操控权限：已开启（点击管理）"
-                            } else {
-                                "开启自动操控权限（无障碍）"
-                            }
-                        )
-                    }
                     if (!uiState.environment.termuxRunCommandGranted) {
                         OutlinedButton(
                             onClick = onRequestTermuxPermission,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text("授予 Termux 后台静默调用权限")
+                            Text("授权 Termux")
                         }
                     }
                     OutlinedButton(
@@ -980,8 +730,12 @@ private fun AdvancedSettingsCard(
                     ) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("复制手动安装命令（备用）")
+                        Text("复制部署命令")
                     }
+                    OutlinedButton(
+                        onClick = { onCopyActionCommand(TermuxAction.START_SERVICE) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("复制启动命令") }
                     TextButton(
                         onClick = { TermuxBridge.openTermux(context) },
                         modifier = Modifier.align(Alignment.End)

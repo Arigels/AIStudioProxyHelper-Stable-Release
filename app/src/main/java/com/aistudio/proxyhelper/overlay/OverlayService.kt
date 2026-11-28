@@ -39,7 +39,6 @@ import com.aistudio.proxyhelper.R
 import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentMode
-import com.aistudio.proxyhelper.automation.AutomationController
 import com.aistudio.proxyhelper.data.ErrorCodeRules
 import com.aistudio.proxyhelper.data.ErrorFinding
 import com.aistudio.proxyhelper.data.ErrorKind
@@ -68,12 +67,13 @@ data class OverlaySnapshot(
     val deploying: Boolean = false,
     val hasDeployed: Boolean = false,
     val termuxInstalled: Boolean = false,
-    val a11yEnabled: Boolean = false,
     /** 运行时完整本机地址（scheme + host + port）；为空时 UI 显示「地址获取中」，不拼默认值 */
     val localBaseUrl: String = ""
 )
 
 object OverlayState {
+    var deployRequested = false
+
     @Volatile
     var deployStartedAt: Long = 0L
 
@@ -184,7 +184,7 @@ object OverlayState {
 
 /**
  * 悬浮窗：在 Termux / 酒馆上方显示当前状态与下一步提示。
- * 支持拖拽；点击「🩺 报错」自动调用 AI 分析后台日志与屏幕内容，放大显示并可上下滚动，点 ✕ 恢复原形。
+ * 支持拖拽、日志和服务状态排障。
  */
 class OverlayService : Service() {
 
@@ -230,13 +230,6 @@ class OverlayService : Service() {
     /** 回看定位：-1 表示跟随最新一步，其余为正在回看的 0–4 阶段 */
     private var cookieViewStage = -1
 
-    /** B08：Termux 环境自检结论。UNKNOWN 表示没测到，按原流程走。 */
-    private enum class EnvVerdict { UNKNOWN, CHECKING, OK, NEED_PY, NEED_UV }
-
-    private var envVerdict = EnvVerdict.UNKNOWN
-    private var envProbeSent = false
-    private var envProbeAt = 0L
-    private var envRetryCount = 0
     private var tutorialEdgeSwitch: TextView? = null
     private var tutorialFirefoxSwitch: TextView? = null
     private var detailsBox: LinearLayout? = null
@@ -266,8 +259,6 @@ class OverlayService : Service() {
     /** S1 主按钮打开失败时的红色提示行 */
     private var tutorialFailHint: String? = null
 
-    /** 部署步是否已弹出 VPN 确认卡 */
-    private var deployVpnConfirmShown = false
 
     /** S3 点「复制 AI Studio 链接」前的覆盖确认：避免把剪贴板里的 Cookie JSON 冲成网址 */
     private var linkCopyConfirmShown = false
@@ -283,8 +274,6 @@ class OverlayService : Service() {
         get() = guidePrefs.getBoolean("paste_step_confirmed", false)
         set(value) = guidePrefs.edit().putBoolean("paste_step_confirmed", value).apply()
 
-    /** 刚点过「开始部署」的时刻：Activity 启动前 20 秒内按部署中显示，避免卡片闪回 */
-    private var deployTapAt = 0L
 
     /** 打开 Termux 失败时保留红色提示，避免下一次重渲染把它冲掉 */
     private var tavernFailHint = false
@@ -1104,7 +1093,7 @@ class OverlayService : Service() {
         // 断线防抖：online 变 false 记时间戳，恢复 true 立即清零；恢复时记一次掉线事件（P1）
         val wasOnlineBefore = sawOnlineThisRun
         if (snapshot.online) {
-            if (!proxyEverOnline) proxyEverOnline = true
+            if (snapshot.hasDeployed && !proxyEverOnline) proxyEverOnline = true
             // 只有「先在线过、再掉线、又恢复」才算一次掉线事件；
             // 服务刚拉起时那一次不算，否则重启几次悬浮窗就会误报频繁掉线
             if (offlineSince > 0L && !statusStale && wasOnlineBefore) {
@@ -1166,7 +1155,7 @@ class OverlayService : Service() {
         titleText?.text = when {
             snapshot.error != null -> "反代助手 · 出错了"
             showTakeover -> "反代助手 · 反代断线"
-            needCookie -> "反代助手 · 部署完成 🎉"
+            needCookie -> "反代助手 · 待导入账号"
             snapshot.online -> "反代助手 · 运行中 :${snapshot.port}"
             OverlayState.deployStartedAt > 0L -> "反代助手 · 搭建中"
             else -> "反代助手"
@@ -1238,14 +1227,34 @@ class OverlayService : Service() {
         if (cookieDone) {
             cookieClipLength = 0
             tutorialBrowser = null
-            deployVpnConfirmShown = false
             linkCopyConfirmShown = false
             studioOpenError = null
             studioOpenedAt = 0L
             tutorialFailHint = null
         }
-        scanEnvReport()
+        val deploymentPrefs = SettingsRepository(applicationContext)
         when {
+            deploymentPrefs.deploymentNotice && !reportMode -> {
+                if (deploymentPrefs.markDeploymentNoticeShown() && minimized) {
+                    minimized = false
+                    guidePrefs.edit().putBoolean("overlay_minimized", false).apply()
+                }
+                renderTutorial(false)
+                tutorialText?.apply {
+                    visibility = View.VISIBLE
+                    text = "反代服务已上线。请返回反代助手，在「账号」页获取 Cookie。"
+                    setOnClickListener(null)
+                }
+                tutorialButton?.apply {
+                    visibility = View.VISIBLE
+                    isEnabled = true
+                    alpha = 1f
+                    text = "返回反代助手"
+                    setOnClickListener {
+                        if (openApp(tab = 1)) deploymentPrefs.dismissDeploymentNotice()
+                    }
+                }
+            }
             showTakeover -> {
                 renderTutorial(false)
                 renderTavernGuide(false)
@@ -1513,7 +1522,7 @@ class OverlayService : Service() {
             proxyEverOnline
         val firstDeploy = !everDeployed
         val deployFailed = firstDeploy && snapshot.error != null && !snapshot.online
-        val deployed = everDeployed || snapshot.online
+        val deployed = everDeployed
 
         val computed = when {
             firstDeploy && (deployingNow || deployFailed) -> 0
@@ -1552,7 +1561,6 @@ class OverlayService : Service() {
             linkCopyConfirmShown = false
             studioOpenError = null
         }
-        if (view != 0) deployVpnConfirmShown = false
 
         tut.setTypeface(null, Typeface.NORMAL)
         tut.background = tutorialPanelBackground()
@@ -1749,120 +1757,6 @@ class OverlayService : Service() {
         render()
     }
 
-    /** 读 LogCollector 里最后一次 ENV_BEGIN…ENV_END 报告，更新 envVerdict。 */
-    private fun scanEnvReport() {
-        if (envVerdict != EnvVerdict.CHECKING) return
-        val lines = LogCollector.getLog(60).lines().map { it.trim() }
-        val end = lines.indexOfLast { it == "ENV_END" }
-        if (end < 0) return
-        val start = lines.subList(0, end).indexOfLast { it == "ENV_BEGIN" }
-        if (start < 0) return
-        val seg = lines.subList(start + 1, end)
-        var py = ""
-        var pyVer = ""
-        var uv = ""
-        for (line in seg) {
-            when {
-                line.startsWith("PY=") -> py = line.removePrefix("PY=").trim()
-                line.startsWith("PYVER=") -> pyVer = line.removePrefix("PYVER=").trim()
-                line.startsWith("UV=") -> uv = line.removePrefix("UV=").trim()
-            }
-        }
-        val pyUsable = py.isNotBlank() && py != "MISSING" && pythonAtLeast311(pyVer)
-        envVerdict = when {
-            !pyUsable -> EnvVerdict.NEED_PY
-            uv.isBlank() || uv == "MISSING" -> EnvVerdict.NEED_UV
-            else -> EnvVerdict.OK
-        }
-        handler.post { render() }
-    }
-
-    /** 形如 "Python 3.13.1" 判主版本 3、次版本 ≥ 11；解析不出按不合格处理。 */
-    private fun pythonAtLeast311(versionLine: String): Boolean {
-        val m = Regex("Python\\s+3\\.(\\d+)").find(versionLine) ?: return false
-        return (m.groupValues[1].toIntOrNull() ?: -1) >= 11
-    }
-
-    /** B08：环境不合格时顶替教程第一步，不新增步骤号。 */
-    private fun renderEnvStageCard(
-        tut: TextView,
-        btn: TextView?,
-        altBtn: TextView?,
-        continueRow: LinearLayout?
-    ) {
-        val isPy = envVerdict == EnvVerdict.NEED_PY
-        tut.visibility = View.VISIBLE
-        tut.setTextColor(Color.parseColor("#FCA5A5"))
-        tut.background = tutorialPanelBackground()
-        tut.setOnClickListener(null)
-        val reason = if (isPy) {
-            "Termux 里的 Python 不可用，会导致部署失败\n" +
-                "原因：反代依赖需要 Python 3.11 及以上，当前环境没有可用的 Python，安装会中断。"
-        } else {
-            "Termux 里没有 uv，现在部署会失败。\n" +
-                "原因：当前 Termux 环境里没有 uv，依赖解析无法进行，安装会中断。"
-        }
-        val tail = if (envRetryCount >= 3) {
-            "\n重新检测 3 次仍未通过。可以继续部署，但这次很可能失败；失败后点击悬浮窗的「🩺 报错」，把日志发给我。"
-        } else if (envRetryCount >= 1) {
-            "\n重新检测仍未通过。第一条命令报错时，先在 Termux 执行 termux-change-repo 换回官方软件源，再重跑上面两条。"
-        } else {
-            ""
-        }
-        tut.text = reason + "\n" +
-            "按顺序复制粘贴并回车运行以下指令：\n" +
-            "① pkg update -y && pkg upgrade -y\n" +
-            "② pkg install -y python\n" +
-            "\n在第①条指令尚未运行完成时，请不要粘贴第二条指令，全部运行完成后点击下方按钮\n" +
-            "「我已执行完，重新检测」。" + tail
-
-        tutorialBadge?.visibility = View.VISIBLE
-        tutorialBadge?.text = "第 1/7 步 · 环境准备"
-        tutorialNavRow?.visibility = View.GONE
-
-        btn?.visibility = View.VISIBLE
-        btn?.isEnabled = true
-        btn?.alpha = 1f
-        if (envRetryCount >= 3) {
-            btn?.text = "仍然继续（大概率安装失败）"
-            btn?.setOnClickListener {
-                envVerdict = EnvVerdict.OK
-                deployVpnConfirmShown = true
-                render()
-            }
-            altBtn?.visibility = View.GONE
-        } else {
-            btn?.text = "复制第 1 条"
-            btn?.setOnClickListener {
-                TermuxBridge.copyToClipboard(this, "环境准备命令 1", "pkg update -y && pkg upgrade -y")
-                showCopyTip(btn, "命令已复制")
-            }
-            altBtn?.visibility = View.VISIBLE
-            altBtn?.text = "复制第 2 条"
-            altBtn?.setOnClickListener {
-                TermuxBridge.copyToClipboard(this, "环境准备命令 2", "pkg install -y python")
-                showCopyTip(altBtn, "命令已复制")
-            }
-        }
-
-        continueRow?.visibility = View.VISIBLE
-        continueRow?.removeAllViews()
-        val retry = TextView(this).apply {
-            text = "我已执行完，重新检测"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(4), dp(6), dp(4), dp(6))
-            setOnClickListener {
-                envProbeSent = false
-                envRetryCount += 1
-                envVerdict = EnvVerdict.UNKNOWN
-                render()
-            }
-        }
-        continueRow?.addView(retry)
-    }
-
-    /** 第 1 步：半自动部署。Termux 没装先装；VPN 在卡内确认；部署中显示实时阶段。 */
     private fun renderDeployStage(
         tut: TextView,
         btn: TextView?,
@@ -1872,117 +1766,31 @@ class OverlayService : Service() {
         continueRow?.visibility = View.GONE
         tut.setOnClickListener(null)
         tut.setTextColor(Color.parseColor("#DBEAFE"))
-        val termuxNow = isPackageInstalled(TermuxBridge.TERMUX_PACKAGE)
-        val snapshot = OverlayState.snapshot
-        val repo = SettingsRepository(applicationContext)
-        // 「跑通过一次」就算部署过：之后掉线 / 超时 / 重启服务都不再回到部署卡
-        val everDeployed = snapshot.hasDeployed ||
-            repo.hasDeployed ||
-            repo.deploySucceeded ||
-            proxyEverOnline
-        val justTapped = deployTapAt > 0L && System.currentTimeMillis() - deployTapAt < 20_000L
-        val deploying = !everDeployed && (snapshot.deploying || justTapped)
-        // B08-patch1：上次部署失败也允许再探一次，10 秒节流，避免重试路径永远看不到环境卡
-        if (!everDeployed && snapshot.error != null && !snapshot.online &&
-            envVerdict == EnvVerdict.UNKNOWN &&
-            System.currentTimeMillis() - envProbeAt >= 10_000L
-        ) {
-            envProbeSent = false
+        val installed = isPackageInstalled(TermuxBridge.TERMUX_PACKAGE)
+        val pending = SettingsRepository(applicationContext).deploymentId.isNotEmpty()
+        tut.text = when {
+            !installed -> "下载完成后请手动安装。"
+            pending -> "正在等待 Termux 部署，请查看原会话的进度。"
+            else -> "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。"
         }
-        // B08：首次进部署卡先做一次环境自检，不合格就顶替这一步
-        if (termuxNow && !everDeployed && !deploying) {
-            if (!envProbeSent) {
-                envProbeSent = true
-                envProbeAt = System.currentTimeMillis()
-                val sent = TermuxBridge.runEnvProbe(this)
-                envVerdict = if (sent) EnvVerdict.CHECKING else EnvVerdict.UNKNOWN
-                if (sent) {
-                    handler.postDelayed({
-                        if (envVerdict == EnvVerdict.CHECKING) {
-                            envVerdict = EnvVerdict.UNKNOWN
-                            render()
-                        }
-                    }, 5000L)
-                }
-            }
-            when (envVerdict) {
-                EnvVerdict.CHECKING -> {
-                    if (snapshot.error == null) {
-                        tut.text = "正在检查 Termux 环境…"
-                        tut.setTextColor(Color.parseColor("#DBEAFE"))
-                        tut.setOnClickListener(null)
-                        btn?.visibility = View.VISIBLE
-                        btn?.text = "正在检查环境…"
-                        btn?.isEnabled = false
-                        btn?.alpha = 0.5f
-                        altBtn?.visibility = View.GONE
-                        continueRow?.visibility = View.GONE
-                        return
-                    }
-                }
-                EnvVerdict.NEED_PY, EnvVerdict.NEED_UV -> {
-                    renderEnvStageCard(tut, btn, altBtn, continueRow)
-                    return
-                }
-                else -> Unit
+        btn?.visibility = View.VISIBLE
+        btn?.isEnabled = true
+        btn?.alpha = 1f
+        btn?.text = when {
+            !installed -> "下载 Termux"
+            pending -> "打开 Termux"
+            else -> "一键部署反代"
+        }
+        btn?.setOnClickListener {
+            when {
+                !installed -> TermuxBridge.downloadTermux(this)
+                pending -> TermuxBridge.openTermux(this)
+                else -> startDeployFromOverlay()
             }
         }
-        when {
-            !termuxNow -> {
-                tut.text = "还没装 Termux（必须 F-Droid / GitHub 的 arm64 版，商店旧版不行）"
-                btn?.visibility = View.VISIBLE
-                btn?.text = "去装 Termux"
-                btn?.setOnClickListener { TermuxBridge.openUrl(this, TermuxBridge.URL_TERMUX_FDROID) }
-                altBtn?.visibility = View.VISIBLE
-                altBtn?.text = "我已装好，重新检测"
-                altBtn?.setOnClickListener { render() }
-            }
-            deployVpnConfirmShown -> {
-                tut.text = "⚠️ 先确认 VPN 已开（要能打开 Google），否则部署中途会失败"
-                tut.setTextColor(Color.parseColor("#FDE68A"))
-                btn?.visibility = View.VISIBLE
-                btn?.text = "已开，开始部署"
-                btn?.setOnClickListener {
-                    deployVpnConfirmShown = false
-                    deployTapAt = System.currentTimeMillis()
-                    startDeployFromOverlay()
-                    render()
-                }
-                altBtn?.visibility = View.VISIBLE
-                altBtn?.text = "取消"
-                altBtn?.setOnClickListener { deployVpnConfirmShown = false; render() }
-            }
-            snapshot.error != null && !snapshot.online -> {
-                tut.text = "部署出错了：${snapshot.error.take(60)}"
-                tut.setTextColor(Color.parseColor("#FCA5A5"))
-                btn?.visibility = View.VISIBLE
-                btn?.text = "重新部署"
-                btn?.setOnClickListener { deployVpnConfirmShown = true; render() }
-                altBtn?.visibility = View.VISIBLE
-                altBtn?.text = "查看诊断"
-                altBtn?.setOnClickListener { runDiagnose() }
-            }
-            deploying -> {
-                tut.text = "正在部署：${snapshot.stage.ifBlank { "准备中" }}\n" +
-                    "约 5~15 分钟；编译阶段长时间没输出是正常的，别杀 Termux"
-                btn?.visibility = View.VISIBLE
-                btn?.text = "打开 Termux 查看"
-                btn?.setOnClickListener { TermuxBridge.openTermux(this) }
-                altBtn?.visibility = View.VISIBLE
-                altBtn?.text = "出错了？诊断"
-                altBtn?.setOnClickListener { runDiagnose() }
-            }
-            else -> {
-                tut.text = "请开启 VPN 并全程保持连接，并确认酒馆保持关闭、没有在 Termux 运行任何项目。\n" +
-                    "点击「开始半自动部署」开始部署，跳转 Termux 后粘贴指令并回车，等待部署完成。"
-                btn?.visibility = View.VISIBLE
-                btn?.text = "开始半自动部署"
-                btn?.setOnClickListener { deployVpnConfirmShown = true; render() }
-                altBtn?.visibility = View.VISIBLE
-                altBtn?.text = "打开 Termux"
-                altBtn?.setOnClickListener { TermuxBridge.openTermux(this) }
-            }
-        }
+        altBtn?.visibility = if (pending) View.VISIBLE else View.GONE
+        altBtn?.text = "返回反代助手"
+        altBtn?.setOnClickListener { openApp(tab = 0) }
     }
 
     /** 第 2 步：装支持扩展的浏览器；检测到包名会自动跳到下一步。 */
@@ -2327,7 +2135,7 @@ class OverlayService : Service() {
         return t.contains("\"name\"") && t.contains("\"value\"")
     }
 
-    private fun openApp(tab: Int? = null, pasteFromClipboard: Boolean = false) {
+    private fun openApp(tab: Int? = null, pasteFromClipboard: Boolean = false): Boolean {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (tab != null) putExtra(MainActivity.EXTRA_TAB, tab)
@@ -2339,15 +2147,20 @@ class OverlayService : Service() {
             Toast.makeText(this, "打不开 App，请从桌面手动打开「反代助手」", Toast.LENGTH_LONG).show()
         }
         handler.post { render() }
+        return ok
     }
 
-    /** 悬浮窗直接拉起半自动部署：VPN 已在本卡确认，App 内不再重复弹确认框 */
     private fun startDeployFromOverlay() {
+        if (OverlayState.deployRequested) return
+        OverlayState.deployRequested = true
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra(MainActivity.EXTRA_DEPLOY_NOW, true)
         }
-        runCatching { startActivity(intent) }
+        runCatching { startActivity(intent) }.onFailure {
+            OverlayState.deployRequested = false
+            Toast.makeText(this, "请打开反代助手，在反代页开始部署。", Toast.LENGTH_LONG).show()
+        }
     }
 
     /** 悬浮窗直接拉起反代服务（部署完成但服务停了时使用） */
@@ -2407,11 +2220,18 @@ class OverlayService : Service() {
         return false
     }
 
-    /** 抓日志 + 当前屏幕文本，严格按当前选中的 AI 书签（自定义 / 本地反代）单路径分析错误。 */
+    /** 使用已回传的 Termux 日志、服务状态和用户选中的 AI 书签。 */
     private fun runDiagnose() {
         val prefs = SettingsRepository(applicationContext)
         val settings = prefs.load()
-        val serviceOnline = OverlayState.snapshot.online
+        diagnoseJob?.cancel()
+        val snap = OverlayState.snapshot
+        val serviceOnline = snap.online
+        val log = LogCollector.getTermuxLog()
+        if (log.isBlank()) {
+            showReport("暂无可用日志。请打开 Termux 查看命令输出。\n服务在线=$serviceOnline，已知报错=${snap.error ?: "无"}", openTerminal = true)
+            return
+        }
         // 严格隔离：只使用用户在「解疑」页选中的那一个书签，不串用另一个途径
         val useLocal = prefs.agentUseLocal
 
@@ -2435,10 +2255,7 @@ class OverlayService : Service() {
             }
         }
 
-        val sourceLabel = if (useLocal) "本地反代 (${prefs.agentLocalModel})" else "自定义 (${prefs.agentModel})"
-        showReport("正在读取后台日志和屏幕内容，调用 $sourceLabel 分析中，请稍等…")
-
-        diagnoseJob?.cancel()
+        showReport("正在读取日志和服务状态，请稍候。")
         diagnoseJob = diagnosisScope.launch {
             val config = AgentConfig(
                 baseUrl = prefs.agentBaseUrl,
@@ -2449,15 +2266,10 @@ class OverlayService : Service() {
                 localModel = prefs.agentLocalModel,
                 localApiKey = prefs.agentLocalKey.ifBlank { "aistudio-api" }
             )
-            val log = LogCollector.getLog(120)
-            val screen = AutomationController.captureActiveWindowText()
-            val snap = OverlayState.snapshot
             val payload = buildString {
                 appendLine("【当前反代状态】在线=${snap.online}，端口=${settings.port}，阶段=${snap.stage}，已知报错=${snap.error ?: "无"}")
                 appendLine("【最近命令日志】")
                 appendLine(log.ifBlank { "（空）" })
-                appendLine("【当前屏幕文本】")
-                appendLine(screen.take(2000).ifBlank { "（未开启无障碍或读不到屏幕文本）" })
             }
             val answer = runCatching {
                 AgentEngine().run(
@@ -2478,7 +2290,7 @@ class OverlayService : Service() {
     }
 
     /** 放大悬浮窗（最大约分屏尺寸）并显示报错分析结果，字多可上下滑动；点 — 收起，点 ✕ 关闭悬浮窗。 */
-    private fun showReport(text: String) {
+    private fun showReport(text: String, openTerminal: Boolean = false) {
         val params = panelParams ?: return
         if (!reportMode) {
             savedX = params.x
@@ -2492,6 +2304,14 @@ class OverlayService : Service() {
         detailsBox?.visibility = View.VISIBLE
         aiText?.text = "AI 报错分析（可上下滑动，点右上角 — 收起、✕ 关闭）：\n\n$text"
         aiText?.visibility = View.VISIBLE
+        detailsBox?.let { box ->
+            box.findViewWithTag<View>("open-report-termux")?.let { box.removeView(it) }
+            if (openTerminal) box.addView(android.widget.Button(this).apply {
+                tag = "open-report-termux"
+                this.text = "打开 Termux"
+                setOnClickListener { TermuxBridge.openTermux(this@OverlayService) }
+            })
+        }
         elapsedText?.visibility = View.VISIBLE
 
         detailsScroll?.let { sv ->
@@ -2516,6 +2336,9 @@ class OverlayService : Service() {
 
     /** 点 — 收起报错面板，悬浮窗恢复原来的小尺寸与位置。 */
     private fun exitReportMode() {
+        detailsBox?.let { box ->
+            box.findViewWithTag<View>("open-report-termux")?.let { box.removeView(it) }
+        }
         reportMode = false
         detailsExpanded = false
         detailsBox?.visibility = View.GONE
