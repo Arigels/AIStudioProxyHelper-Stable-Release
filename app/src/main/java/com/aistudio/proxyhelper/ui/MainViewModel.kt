@@ -14,6 +14,10 @@ import com.aistudio.proxyhelper.data.ErrorFinding
 import com.aistudio.proxyhelper.data.ImportResult
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.PublicNetworkRisk
+import com.aistudio.proxyhelper.data.RuntimeAction
+import com.aistudio.proxyhelper.data.RuntimeInstall
+import com.aistudio.proxyhelper.data.RuntimePlayback
+import com.aistudio.proxyhelper.data.RuntimeReport
 import com.aistudio.proxyhelper.data.ServiceStatus
 import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
@@ -26,7 +30,9 @@ import com.aistudio.proxyhelper.overlay.OverlayService
 import com.aistudio.proxyhelper.overlay.OverlaySnapshot
 import com.aistudio.proxyhelper.overlay.OverlayState
 import com.aistudio.proxyhelper.network.ProxyApiClient
+import com.aistudio.proxyhelper.termux.SilentKeepaliveCommands
 import com.aistudio.proxyhelper.termux.TermuxBridge
+import com.aistudio.proxyhelper.termux.TermuxRuntimeResult
 import com.aistudio.proxyhelper.termux.TermuxDispatchResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +84,10 @@ data class MainUiState(
     val canDrawOverlays: Boolean = false,
     val overlayRunning: Boolean = false,
     val deploySucceeded: Boolean = false,
+    val clientConnectionConfirmed: Boolean = false,
+    val runtimeReport: RuntimeReport? = null,
+    val runtimeChecking: Boolean = false,
+    val runtimeFeedback: String? = null,
     val publicNetworkAlert: PublicNetworkRisk? = null,
     val showSecurityKeyDialog: Boolean = false,
     val savingSecurityKeys: Boolean = false,
@@ -94,7 +104,14 @@ data class MainUiState(
     /** 最近一次识别到的错误（只读展示用，悬浮窗与账号页共用） */
     val lastError: ErrorFinding? = null,
     val lastErrorAt: Long? = null
-)
+) {
+    val hasUsableClientAccount: Boolean
+        get() = service.accounts.any { it.enabled && it.isAvailable && !it.sessionExpired }
+
+    val canConfirmClientConnection: Boolean
+        get() = !clientConnectionConfirmed && deploySucceeded && statusLoaded &&
+            service.online && hasUsableClientAccount
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -102,6 +119,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val ACTION_DISPATCH_POLL_INTERVAL_MS = 1500L
         private const val ACTION_DISPATCH_TIMEOUT_MS = 20_000L
         private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
+        private const val RUNTIME_PERMISSION_FAILED = "现象：未能操作后台运行选项。\n原因：Termux 授权或外部调用不可用。\n下一步：返回「反代」页检查 Termux 授权后重试。"
+        private const val RUNTIME_UNCONFIRMED = "现象：暂时无法确认执行结果。\n原因：Termux 未返回可核实的状态。\n下一步：打开 Termux 检查是否正常运行，再返回「反代」页查看。"
+        private const val RUNTIME_COMMAND_FAILED = "现象：Termux 未能完成操作。\n原因：后台命令执行失败。\n下一步：打开 Termux 检查环境，返回后重试。"
         private const val STOP_FAILED = "无法向 Termux 发送停止命令。请检查 Termux 授权和外部调用后重试。"
     }
 
@@ -116,6 +136,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+    private var runtimeJob: Job? = null
+    private var runtimeInstallJob: Job? = null
     private var actionMonitorJob: Job? = null
     private var dispatchSeq: Long = 0L
     private var stoppingPort: Int? = null
@@ -137,7 +159,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             agentLocalKey = settingsRepo.agentLocalKey,
             canDrawOverlays = android.provider.Settings.canDrawOverlays(application),
             overlayRunning = OverlayService.isRunning,
-            deploySucceeded = settingsRepo.deploySucceeded
+            deploySucceeded = settingsRepo.deploySucceeded,
+            clientConnectionConfirmed = settingsRepo.clientConnectionConfirmed
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -371,6 +394,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         refreshServiceStatus(silent = false)
+    }
+
+    fun confirmClientConnection() {
+        if (!_uiState.value.canConfirmClientConnection) return
+        settingsRepo.clientConnectionConfirmed = true
+        _uiState.update { it.copy(clientConnectionConfirmed = true) }
+        performRuntimeAction(RuntimeAction.INITIALIZE)
+    }
+
+    fun refreshRuntimeStatus() = performRuntimeAction(RuntimeAction.STATUS)
+
+    fun performRuntimeAction(action: RuntimeAction) {
+        if (!_uiState.value.clientConnectionConfirmed || runtimeJob?.isActive == true) return
+        if (action == RuntimeAction.INSTALL || action == RuntimeAction.RETRY_INSTALL) {
+            val report = _uiState.value.runtimeReport
+            val expected = if (action == RuntimeAction.INSTALL) RuntimeInstall.PENDING else RuntimeInstall.FAILED
+            if (report?.silentEnabled == true && report.install == expected) {
+                installRuntimePlayer(action)
+            }
+            return
+        }
+        requestRuntimeReport(action)
+    }
+
+    private fun requestRuntimeReport(action: RuntimeAction, installResult: TermuxRuntimeResult? = null) {
+        _uiState.update { it.copy(runtimeChecking = true, runtimeFeedback = null) }
+        runtimeJob = viewModelScope.launch {
+            val result = TermuxBridge.runRuntimeCommand(
+                getApplication(), SilentKeepaliveCommands.command(action), timeoutMillis = 20_000L
+            )
+            val report = result.report
+            val feedback = runtimeFailureMessage(result) ?: when {
+                report?.wakeRequestSucceeded == true && report.wakeEnabled == true -> "已请求开启唤醒锁。"
+                report?.wakeRequestSucceeded == true && report.wakeEnabled == false -> "已请求释放唤醒锁。"
+                action == RuntimeAction.SILENT_OFF && report?.playback != RuntimePlayback.OFF -> RUNTIME_UNCONFIRMED
+                installResult != null && (report?.install == RuntimeInstall.RUNNING ||
+                    report?.install == RuntimeInstall.PENDING ||
+                    (report?.silentEnabled == true && report.playback != RuntimePlayback.ON &&
+                        installResult.report?.operationFailed == true)) -> runtimeFailureMessage(installResult)
+                else -> null
+            }
+            _uiState.update {
+                it.copy(runtimeReport = report, runtimeFeedback = feedback, runtimeChecking = false)
+            }
+            if ((action == RuntimeAction.INITIALIZE || action == RuntimeAction.SILENT_ON) &&
+                report?.silentEnabled == true && report.install == RuntimeInstall.PENDING
+            ) {
+                installRuntimePlayer(RuntimeAction.INSTALL)
+            }
+        }
+    }
+
+    private fun installRuntimePlayer(action: RuntimeAction) {
+        if (runtimeInstallJob?.isActive == true) return
+        _uiState.update { state ->
+            state.copy(
+                runtimeReport = state.runtimeReport?.copy(install = RuntimeInstall.RUNNING),
+                runtimeFeedback = null
+            )
+        }
+        runtimeInstallJob = viewModelScope.launch {
+            val installResult = TermuxBridge.runRuntimeCommand(
+                getApplication(), SilentKeepaliveCommands.command(action), timeoutMillis = 120_000L
+            )
+            // 等待最新的手动操作，再以独立查询回写状态。安装回执只用于反馈。
+            while (true) {
+                val pending = runtimeJob
+                if (pending?.isActive != true) break
+                pending.join()
+            }
+            requestRuntimeReport(RuntimeAction.STATUS, installResult)
+        }
+    }
+
+    private fun runtimeFailureMessage(result: TermuxRuntimeResult): String? = when {
+        result.accessUnavailable -> RUNTIME_PERMISSION_FAILED
+        result.commandFailed || result.report?.operationFailed == true -> RUNTIME_COMMAND_FAILED
+        result.report == null -> RUNTIME_UNCONFIRMED
+        else -> null
     }
 
     fun executeTermuxAction(action: TermuxAction) {
@@ -614,7 +716,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val result = TermuxBridge.runInTermux(ctx, action, settings)
         if (result == TermuxDispatchResult.SentToTermux) {
             showMessage("已向 Termux 发送「${action.title}」。")
-            if (action in setOf(TermuxAction.START_SERVICE, TermuxAction.STOP_SERVICE, TermuxAction.ACQUIRE_WAKELOCK)) {
+            if (action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE) {
                 monitorActionDispatch(action, settings, marker)
             }
         } else if (action == TermuxAction.STOP_SERVICE) {
@@ -741,26 +843,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                             }
                             updateOverlaySnapshot(status)
-                            return@launch
-                        }
-                    }
-
-                    TermuxAction.ACQUIRE_WAKELOCK -> {
-                        if (recentLog.contains("[唤醒锁] 执行失败")) {
-                            LogCollector.append("[唤醒锁] 结果：执行失败")
-                            _uiState.update {
-                                it.copy(
-                                    snackbarMessage = "开启唤醒锁执行失败：未找到 termux-wake-lock，请确认使用 F-Droid 版 Termux 且 termux-tools 完整"
-                                )
-                            }
-                            return@launch
-                        }
-                        if (recentLog.contains("[唤醒锁] termux-wake-lock 已执行")) {
-                            _uiState.update {
-                                it.copy(
-                                    snackbarMessage = "已申请唤醒锁：Termux 会尽量保持 CPU 唤醒；唤醒锁不能防杀后台，请同时在「电池 → 本 App/Termux」里设为「无限制」"
-                                )
-                            }
                             return@launch
                         }
                     }

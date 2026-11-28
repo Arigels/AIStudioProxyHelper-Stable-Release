@@ -205,12 +205,6 @@ fun AIStudioProxyApp(
     val context = LocalContext.current
     val prefs = remember { SettingsRepository(context) }
     var selectedTab by rememberSaveable { mutableIntStateOf(MainActivity.TAB_SETUP) }
-    val tutorialDone = remember(uiState.service.accounts.size, prefs.hasImportedAccount) {
-        val guidePrefs = context.getSharedPreferences("aistudio_tutorial", Context.MODE_PRIVATE)
-        prefs.hasImportedAccount ||
-            uiState.service.accounts.isNotEmpty() ||
-            guidePrefs.getBoolean("cookie_done", false)
-    }
     var initialRouteDone by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(requestedTab) {
         if (requestedTab != null) {
@@ -275,6 +269,15 @@ fun AIStudioProxyApp(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, selectedTab, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && selectedTab == MainActivity.TAB_SETUP) {
+                viewModel.refreshRuntimeStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var showDisclaimer by remember { mutableStateOf(!prefs.disclaimerAccepted) }
     var showWizard by remember {
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)
@@ -536,7 +539,8 @@ fun AIStudioProxyApp(
                 when (selectedTab) {
                     MainActivity.TAB_SETUP -> SetupScreen(
                         uiState = uiState,
-                        tutorialDone = tutorialDone,
+                        onConfirmClient = viewModel::confirmClientConnection,
+                        onRuntimeAction = viewModel::performRuntimeAction,
                         onRequestTermuxPermission = requestTermuxPermission,
                         onOpenTermux = openOrDownloadTermux,
                         onEndDeploy = viewModel::confirmDeployEnded,

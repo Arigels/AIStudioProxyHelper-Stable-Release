@@ -69,6 +69,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.data.ProxySettings
+import com.aistudio.proxyhelper.data.RuntimeAction
+import com.aistudio.proxyhelper.data.RuntimeInstall
+import com.aistudio.proxyhelper.data.RuntimePlayback
+import com.aistudio.proxyhelper.data.RuntimeReport
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.network.NetworkVerdict
@@ -78,7 +82,8 @@ import com.aistudio.proxyhelper.termux.TermuxBridge
 @Composable
 fun SetupScreen(
     uiState: MainUiState,
-    tutorialDone: Boolean,
+    onConfirmClient: () -> Unit,
+    onRuntimeAction: (RuntimeAction) -> Unit,
     onRequestTermuxPermission: () -> Unit,
     onOpenTermux: () -> Unit,
     onEndDeploy: () -> Unit,
@@ -129,10 +134,19 @@ fun SetupScreen(
         )
 
 
-        // 1.5 启动反代：只在「部署成功过、但现在没在运行」时出现，做成显眼的离线提醒
-        if (tutorialDone && uiState.deploySucceeded && !uiState.service.online && uiState.statusLoaded) {
-            RestartProxyCard(
-                onRestart = onRestartService
+        val canRestart = uiState.deploySucceeded && uiState.statusLoaded && !uiState.service.online
+        if (canRestart) {
+            RestartProxyCard(onRestart = onRestartService)
+        } else if (uiState.clientConnectionConfirmed) {
+            Text("重启反代", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        }
+        if (uiState.clientConnectionConfirmed) {
+            RuntimeRecommendationsCard(
+                report = uiState.runtimeReport,
+                checking = uiState.runtimeChecking,
+                feedback = uiState.runtimeFeedback,
+                onAction = onRuntimeAction,
+                onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
             )
         }
 
@@ -142,7 +156,8 @@ fun SetupScreen(
             onGoToAccounts = onGoToAccounts,
             onGoToImport = onGoToImport,
             onGoToClients = onGoToClients,
-            onOpenGuide = onOpenGuide
+            onOpenGuide = onOpenGuide,
+            onConfirmClient = onConfirmClient
         )
 
         // 2.5 悬浮窗开关（显眼位置，实时同步授权与运行状态）
@@ -177,12 +192,8 @@ fun SetupScreen(
         AdvancedSettingsCard(
             uiState = uiState,
             onSaveSettings = onSaveSettings,
-            onExecuteAction = onExecuteAction,
             onCopyActionCommand = onCopyActionCommand,
             onRequestTermuxPermission = onRequestTermuxPermission,
-            onOpenTermuxBatterySettings = {
-                EnvironmentChecker.openTermuxAppDetails(context)
-            },
             onOpenSecurityKeys = onOpenSecurityKeys,
             onDeleteApiKey = onDeleteApiKey,
             onCopyText = onCopyText
@@ -505,10 +516,8 @@ private fun PrerequisitesCard(
 private fun AdvancedSettingsCard(
     uiState: MainUiState,
     onSaveSettings: (ProxySettings) -> Unit,
-    onExecuteAction: (TermuxAction) -> Unit,
     onCopyActionCommand: (TermuxAction) -> Unit,
     onRequestTermuxPermission: () -> Unit,
-    onOpenTermuxBatterySettings: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit,
     onCopyText: (String, String) -> Unit
@@ -710,22 +719,6 @@ private fun AdvancedSettingsCard(
                         }
                     }
                     OutlinedButton(
-                        onClick = onOpenTermuxBatterySettings,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("设置 Termux 电池无限制（防杀后台）")
-                    }
-                    OutlinedButton(
-                        onClick = { onExecuteAction(TermuxAction.ACQUIRE_WAKELOCK) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("开启唤醒锁（防锁屏休眠，不防杀后台）")
-                    }
-                    OutlinedButton(
                         onClick = { onCopyActionCommand(TermuxAction.INSTALL_AND_START) },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -767,13 +760,13 @@ private fun RestartProxyCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "⚠️ 反代没有在运行",
+                text = "重启反代",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color(0xFFB91C1C)
             )
             Text(
-                text = "点击下方按钮重启反代",
+                text = "反代没有在运行。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -957,12 +950,14 @@ private fun NextStepsCard(
     onGoToAccounts: () -> Unit,
     onGoToImport: () -> Unit,
     onGoToClients: () -> Unit,
-    onOpenGuide: () -> Unit
+    onOpenGuide: () -> Unit,
+    onConfirmClient: () -> Unit
 ) {
     val service = uiState.service
     if (!service.online) return
 
-    val accountReady = service.accounts.isNotEmpty()
+    val accountReady = uiState.hasUsableClientAccount
+    val needsConfirmation = uiState.canConfirmClientConnection
 
     val title: String
     val desc: String
@@ -976,8 +971,14 @@ private fun NextStepsCard(
             actionLabel = "前往导入页"
             action = onGoToImport
         }
+        needsConfirmation -> {
+            title = "测试客户端连通"
+            desc = "在客户端发送一条测试消息。收到正常回复后，返回这里确认。"
+            actionLabel = "查看客户端设置"
+            action = onGoToClients
+        }
         else -> {
-            title = "全部就绪 ✅"
+            title = "账号已就绪"
             desc = "本机地址可在上方或悬浮窗复制；需要配置酒馆看「解疑」页。模型列表和额度在「账号」页查看。"
             actionLabel = "查看解疑说明"
             action = onOpenGuide
@@ -1028,6 +1029,107 @@ private fun NextStepsCard(
                 TextButton(onClick = if (accountReady) onGoToAccounts else onOpenGuide) {
                     Text(if (accountReady) "查看账号" else "使用说明", maxLines = 1)
                 }
+            }
+            if (needsConfirmation) {
+                Button(onClick = onConfirmClient, modifier = Modifier.fillMaxWidth()) {
+                    Text("确认已连通")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeRecommendationsCard(
+    report: RuntimeReport?,
+    checking: Boolean,
+    feedback: String?,
+    onAction: (RuntimeAction) -> Unit,
+    onOpenBatterySettings: () -> Unit
+) {
+    val typography = MaterialTheme.typography
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("后台运行建议", style = typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("按需设置以下选项，减少 Termux 在后台被挂起的情况。", style = typography.bodyMedium)
+            HorizontalDivider()
+            Text("锁后台", style = typography.titleSmall)
+            Text("打开手机的最近任务，在 Termux 卡片菜单中选择「锁定」。部分手机没有此选项。", style = typography.bodySmall)
+            OutlinedButton(onClick = onOpenBatterySettings) {
+                Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("电池无限制")
+            }
+            Text("在 Termux 的应用信息中打开电池设置，选择「无限制」或允许后台活动。", style = typography.bodySmall)
+            HorizontalDivider()
+            Text("唤醒锁", style = typography.titleSmall)
+            Text("默认随 Termux 启动，可能增加耗电。关闭会释放 Termux 共用的唤醒锁。", style = typography.bodySmall)
+            report?.wakeEnabled?.let { enabled ->
+                Text(if (enabled) "自动启动已开启" else "自动启动已关闭", style = typography.bodySmall)
+                OutlinedButton(
+                    onClick = { onAction(if (enabled) RuntimeAction.WAKE_OFF else RuntimeAction.WAKE_ON) },
+                    enabled = !checking
+                ) { Text(if (enabled) "关闭唤醒锁" else "重新开启唤醒锁") }
+            }
+            HorizontalDivider()
+            Text("静音保活", style = typography.titleSmall)
+            Text("默认随 Termux 启动，由 Termux 循环播放静音音轨，可能增加耗电。", style = typography.bodySmall)
+            val playbackText = when (if (checking) RuntimePlayback.CHECKING else report?.playback) {
+                RuntimePlayback.ON -> "已开启"
+                RuntimePlayback.OFF -> "已关闭"
+                RuntimePlayback.CHECKING -> "正在确认"
+                else -> "状态未知"
+            }
+            Text(playbackText, style = typography.bodySmall)
+            report?.silentEnabled?.let { enabled ->
+                Text(if (enabled) "自动启动已开启" else "自动启动已关闭", style = typography.bodySmall)
+                OutlinedButton(
+                    onClick = { onAction(if (enabled) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
+                    enabled = !checking
+                ) { Text(if (enabled) "关闭静音保活" else "重新开启静音保活") }
+            }
+            when (report?.install) {
+                RuntimeInstall.RUNNING ->
+                    Text("正在 Termux 中安装静音播放器。", style = typography.bodySmall)
+                RuntimeInstall.PENDING -> if (report?.silentEnabled == true) {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = !checking) {
+                        Text("安装静音播放器")
+                    }
+                }
+                RuntimeInstall.FAILED -> {
+                    Text(
+                        "现象：静音播放器未安装成功。\n原因：可能是网络、存储空间或 Termux 正在安装其他软件。\n下一步：检查后点击「重试安装」。",
+                        style = typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = { onAction(RuntimeAction.RETRY_INSTALL) },
+                        enabled = !checking && report?.silentEnabled == true
+                    ) { Text("重试安装") }
+                }
+                else -> Unit
+            }
+            if (report != null && !report.shellHookReady && report.initialized) {
+                Text(
+                    "无法为新开的 Termux 会话设置自动启动。从「反代」页启动反代时仍会按保存的选择执行。",
+                    style = typography.bodySmall
+                )
+            }
+            if (feedback != null) Text(feedback, style = typography.bodySmall)
+            if (report == null || !report.initialized || report.install == RuntimeInstall.RUNNING ||
+                report.playback == RuntimePlayback.UNKNOWN || feedback != null
+            ) {
+                TextButton(
+                    onClick = {
+                        onAction(if (report?.initialized == false) RuntimeAction.INITIALIZE else RuntimeAction.STATUS)
+                    },
+                    enabled = !checking
+                ) { Text(if (report?.initialized == false) "重试设置后台运行" else "查看执行结果") }
             }
         }
     }

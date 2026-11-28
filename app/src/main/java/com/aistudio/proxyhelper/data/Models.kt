@@ -148,6 +148,31 @@ data class ImportResult(
     val importedCount: Int = 0
 )
 
+enum class RuntimeAction(val argument: String) {
+    STATUS("status"),
+    INITIALIZE("initialize"),
+    WAKE_ON("wake-on"),
+    WAKE_OFF("wake-off"),
+    SILENT_ON("silent-on"),
+    SILENT_OFF("silent-off"),
+    INSTALL("install"),
+    RETRY_INSTALL("retry-install")
+}
+
+enum class RuntimePlayback { ON, OFF, CHECKING, UNKNOWN }
+enum class RuntimeInstall { NONE, PENDING, RUNNING, FAILED }
+
+data class RuntimeReport(
+    val initialized: Boolean,
+    val wakeEnabled: Boolean?,
+    val silentEnabled: Boolean?,
+    val shellHookReady: Boolean,
+    val playback: RuntimePlayback,
+    val install: RuntimeInstall,
+    val wakeRequestSucceeded: Boolean?,
+    val operationFailed: Boolean
+)
+
 data class PublicNetworkRisk(
     val key: String,
     val reason: String,
@@ -179,11 +204,6 @@ enum class TermuxAction(
     UPDATE_AND_REBUILD(
         title = "拉取更新并重编引擎",
         subtitle = "执行 git pull && bash install.sh --rebuild 修复或升级版本"
-    ),
-    ACQUIRE_WAKELOCK(
-        title = "开启 Termux 唤醒锁",
-        subtitle = "减少锁屏后被系统挂起；不能防止被杀后台，建议同时关闭电池优化",
-        runInBackground = true
     ),
     ENABLE_EXTERNAL_APPS(
         title = "开启 Termux 外部调用权限",

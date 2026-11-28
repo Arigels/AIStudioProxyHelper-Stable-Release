@@ -8,11 +8,15 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.app.DownloadManager
+import android.app.PendingIntent
 import android.os.Environment
 import android.widget.Toast
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.net.LogCollector
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 
 enum class TermuxDispatchResult { SentToTermux, DispatchFailed }
 
@@ -22,6 +26,7 @@ object TermuxBridge {
     const val PERMISSION_RUN_COMMAND = "com.termux.permission.RUN_COMMAND"
     private const val ACTION_RUN_COMMAND = "com.termux.RUN_COMMAND"
     private const val SERVICE_RUN_COMMAND = "com.termux.app.RunCommandService"
+    private const val EXTRA_PENDING_INTENT = "com.termux.RUN_COMMAND_PENDING_INTENT"
     private const val EXTRA_COMMAND_PATH = "com.termux.RUN_COMMAND_PATH"
     private const val EXTRA_ARGUMENTS = "com.termux.RUN_COMMAND_ARGUMENTS"
     private const val EXTRA_WORKDIR = "com.termux.RUN_COMMAND_WORKDIR"
@@ -77,7 +82,8 @@ object TermuxBridge {
     /**
      * Build the exact bash command for each action, matching the official aistudio-api Termux guide.
      */
-    fun buildCommand(action: TermuxAction, settings: ProxySettings): String {
+    fun buildCommand(action: TermuxAction, settings: ProxySettings, restoreRuntime: Boolean = false): String {
+        val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val dirExpr = normalizeDirExpr(settings.installDir)
         val repoQuoted = shellQuote(settings.repoUrl.trim())
         val port = settings.port.coerceIn(1024, 65535)
@@ -111,7 +117,7 @@ object TermuxBridge {
             TermuxAction.ENABLE_EXTERNAL_APPS -> "(set -e; mkdir -p \"\$HOME/.termux\"; cfg=\"\$HOME/.termux/termux.properties\"; src=\"\$cfg\"; [ -f \"\$src\" ] || src=/dev/null; tmp=\$(mktemp \"\$HOME/.termux/termux.properties.XXXXXX\"); trap 'rm -f \"\$tmp\"' EXIT; awk '!/^[[:space:]]*allow-external-apps([[:space:]]*[:=]|[[:space:]]+|\$)/ { print } END { print \"allow-external-apps = true\" }' \"\$src\" > \"\$tmp\"; mv -f \"\$tmp\" \"\$cfg\"; termux-reload-settings)"
 
             TermuxAction.INSTALL_AND_START -> {
-                "$envExports && $ensureRepoBlock && bash install.sh --start --port $port$proxyFlag"
+                "$runtime$envExports && $ensureRepoBlock && bash install.sh --start --port $port$proxyFlag"
             }
 
             TermuxAction.INSTALL_ONLY -> {
@@ -122,7 +128,7 @@ object TermuxBridge {
                 val stopBlock = buildStopByPortBlock(port)
                 "[ -d $dirExpr ] || exit 1; $stopBlock; " +
                     "if [ \"\$_stop_ok\" -eq 1 ]; then sleep 1; fi; " +
-                    "cd $dirExpr && $envExports && bash start.sh --port $port"
+                    "${runtime}cd $dirExpr && $envExports && bash start.sh --port $port"
             }
 
             TermuxAction.STOP_SERVICE -> {
@@ -139,15 +145,6 @@ object TermuxBridge {
             TermuxAction.UPDATE_AND_REBUILD -> {
                 "if [ ! -d $dirExpr/.git ]; then exit 1; fi && " +
                     "cd $dirExpr && $envExports && git pull --ff-only && bash install.sh --rebuild$proxyFlag"
-            }
-
-            TermuxAction.ACQUIRE_WAKELOCK -> {
-                "if command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock; then " +
-                    "curl -s -m 2 -X POST --data-binary '[唤醒锁] termux-wake-lock 已执行' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "else " +
-                    "curl -s -m 2 -X POST --data-binary '[唤醒锁] 执行失败：未找到或无法执行 termux-wake-lock' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "exit 1; " +
-                    "fi"
             }
         }
     }
@@ -209,7 +206,7 @@ object TermuxBridge {
         settings: ProxySettings,
         requestId: String = ""
     ): TermuxDispatchResult {
-        val command = buildCommand(action, settings)
+        val command = buildCommand(action, settings, restoreRuntime = true)
 
         val script = when (action) {
             TermuxAction.INSTALL_AND_START -> {
@@ -224,20 +221,7 @@ object TermuxBridge {
             else -> command
         }
 
-        val intent = Intent(ACTION_RUN_COMMAND).apply {
-            setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
-            putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
-            putExtra(EXTRA_ARGUMENTS, arrayOf("-lc", script))
-            putExtra(EXTRA_WORKDIR, TERMUX_HOME)
-            putExtra(EXTRA_BACKGROUND, action.runInBackground)
-            putExtra(EXTRA_SESSION_ACTION, if (action.runInBackground) "2" else "0")
-        }
-
-        val service = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
-            else context.startService(intent)
-        }.getOrNull()
-        return if (service != null) {
+        return if (dispatchCommand(context, script, action.runInBackground)) {
             TermuxDispatchResult.SentToTermux
         } else {
             TermuxDispatchResult.DispatchFailed
@@ -366,49 +350,60 @@ object TermuxBridge {
     /** 执行任意 shell 命令（供 AI 助手排障使用），输出会回传到 App 日志。 */
     fun runRawCommand(context: Context, command: String): Boolean {
         if (command.isBlank()) return false
-        val wrapped = captureOutput(command)
-        val intent = Intent(ACTION_RUN_COMMAND).apply {
-            setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
-            putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
-            putExtra(EXTRA_ARGUMENTS, arrayOf("-lc", wrapped))
-            putExtra(EXTRA_WORKDIR, TERMUX_HOME)
-            putExtra(EXTRA_BACKGROUND, true)
-            putExtra(EXTRA_SESSION_ACTION, "2")
-        }
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return dispatchCommand(context, captureOutput(command), background = true)
     }
 
     /** 发一次环境探测；返回 false 表示命令都没发出去（权限未开或 Termux 未就绪）。 */
     fun runEnvProbe(context: Context, requestId: String): Boolean {
         val wrapped = "($ENV_PROBE_BODY) | curl --noproxy '*' -fsS -m 4 --data-binary @- " +
             "http://127.0.0.1:8099/probe/$requestId"
+        return dispatchCommand(context, wrapped, background = true)
+    }
+
+    suspend fun runRuntimeCommand(context: Context, script: String, timeoutMillis: Long): TermuxRuntimeResult {
+        if (context.checkSelfPermission(PERMISSION_RUN_COMMAND) != PackageManager.PERMISSION_GRANTED) {
+            return TermuxRuntimeResult(accessUnavailable = true)
+        }
+        val requestId = UUID.randomUUID().toString()
+        val result = CompletableDeferred<TermuxRuntimeResult>()
+        val intent = Intent(context, TermuxResultReceiver::class.java).apply {
+            data = Uri.fromParts("aistudio-runtime", requestId, null)
+        }
+        val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        val callback = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or mutable)
+        TermuxResultReceiver.pending[requestId] = result
+        try {
+            if (!dispatchCommand(context, script, background = true, callback = callback)) {
+                return TermuxRuntimeResult(accessUnavailable = true)
+            }
+            return withTimeoutOrNull(timeoutMillis) { result.await() } ?: TermuxRuntimeResult()
+        } finally {
+            TermuxResultReceiver.pending.remove(requestId)
+            callback.cancel()
+        }
+    }
+
+    private fun dispatchCommand(
+        context: Context,
+        script: String,
+        background: Boolean,
+        callback: PendingIntent? = null
+    ): Boolean {
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
-            putExtra(EXTRA_ARGUMENTS, arrayOf("-lc", wrapped))
+            val arguments = if (callback == null) arrayOf("-lc", script)
+            else arrayOf("--noprofile", "--norc", "-c", script)
+            putExtra(EXTRA_ARGUMENTS, arguments)
             putExtra(EXTRA_WORKDIR, TERMUX_HOME)
-            putExtra(EXTRA_BACKGROUND, true)
-            putExtra(EXTRA_SESSION_ACTION, "2")
+            putExtra(EXTRA_BACKGROUND, background)
+            putExtra(EXTRA_SESSION_ACTION, if (background) "2" else "0")
+            callback?.let { putExtra(EXTRA_PENDING_INTENT, it) }
         }
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
+        }.getOrNull() != null
     }
 
     /** 尝试直接打开指定包名的 App（如已安装的火狐）。 */

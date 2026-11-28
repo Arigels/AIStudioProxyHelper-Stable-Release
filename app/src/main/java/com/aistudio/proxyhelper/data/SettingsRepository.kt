@@ -163,6 +163,12 @@ class SettingsRepository(context: Context) {
             prefs.edit().putBoolean(KEY_DEPLOY_SUCCEEDED, value).apply()
         }
 
+    var clientConnectionConfirmed: Boolean
+        get() = prefs.getBoolean(KEY_CLIENT_CONNECTION_CONFIRMED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CLIENT_CONNECTION_CONFIRMED, value).apply()
+        }
+
     /** 上次确认反代在线的本地时间（毫秒）；0 表示从没在线过。 */
     var lastOnlineAt: Long
         get() = prefs.getLong(KEY_LAST_ONLINE_AT, 0L)
@@ -180,6 +186,7 @@ class SettingsRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "aistudio_proxy_helper_prefs"
         private const val KEY_PORT = "port"
+        private const val KEY_CLIENT_CONNECTION_CONFIRMED = "client_connection_confirmed"
         private const val KEY_PROXY_URL = "proxy_url"
         private const val KEY_WEB_PASSWORD = "web_password"
         private const val KEY_INSTALL_DIR = "install_dir"
