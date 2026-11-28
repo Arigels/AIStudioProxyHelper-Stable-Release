@@ -49,6 +49,25 @@ data class ModelDailyQuotaDetail(
     val isAvailable: Boolean = true
 )
 
+sealed interface RecentRequest {
+    object Unavailable : RecentRequest
+    object Unsupported : RecentRequest
+    object Empty : RecentRequest
+
+    data class Completed(
+        val completedAtMillis: Long,
+        val durationMillis: Long,
+        val outcome: Outcome,
+        val inputTokens: Long?,
+        val outputTokens: Long?,
+        val cachedTokens: Long?
+    ) : RecentRequest
+
+    enum class Outcome {
+        SUCCESS, RATE_LIMITED, AUTH, TRANSPORT, CANCELLED, OTHER
+    }
+}
+
 data class AccountSummary(
     val id: String,
     val name: String,
@@ -68,7 +87,8 @@ data class AccountSummary(
     val sessionExpired: Boolean = false,
     val cooldownRemainingSec: Int = 0,
     val modelCooldowns: Map<String, Int> = emptyMap(),
-    val todayModels: Map<String, ModelDailyQuotaDetail> = emptyMap()
+    val todayModels: Map<String, ModelDailyQuotaDetail> = emptyMap(),
+    val recentRequest: RecentRequest = RecentRequest.Unavailable
 )
 
 data class ModelMatchRule(

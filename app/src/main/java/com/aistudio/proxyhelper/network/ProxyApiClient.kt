@@ -7,6 +7,7 @@ import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
+import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.data.ServiceStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +17,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeParseException
 import java.util.concurrent.TimeUnit
 
 class ProxyApiClient {
@@ -46,6 +50,10 @@ class ProxyApiClient {
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+
+    private val utcRequestTimestamp = Regex(
+        """([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(?:[Zz]|[+-]00:00)"""
+    )
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -282,7 +290,8 @@ class ProxyApiClient {
                     sessionExpired = rot.optBoolean("session_expired", false),
                     cooldownRemainingSec = rot.optInt("cooldown_remaining", 0),
                     modelCooldowns = modelCooldowns,
-                    todayModels = todayModels
+                    todayModels = todayModels,
+                    recentRequest = parseRecentRequest(acc.id, rot)
                 )
             }
 
@@ -744,6 +753,54 @@ class ProxyApiClient {
         } catch (_: Exception) {
             "HTTP $httpCode"
         }
+    }
+
+    private fun parseRecentRequest(accountId: String, account: JSONObject): RecentRequest {
+        if (accountId.isBlank()) return RecentRequest.Unavailable
+        if (!account.has("last_request")) {
+            return if (account.opt("name") is String && account.opt("enabled") is Boolean) {
+                RecentRequest.Unsupported
+            } else {
+                RecentRequest.Unavailable
+            }
+        }
+        if (account.isNull("last_request")) return RecentRequest.Empty
+        val request = account.optJSONObject("last_request") ?: return RecentRequest.Unavailable
+        val timestamp = request.opt("completed_at") as? String ?: return RecentRequest.Unavailable
+        val match = utcRequestTimestamp.matchEntire(timestamp) ?: return RecentRequest.Unavailable
+        val (seconds, fraction) = match.destructured
+        val milliseconds = fraction.take(3).padEnd(3, '0')
+        val completedAtMillis = try {
+            LocalDateTime.parse("$seconds.$milliseconds").toInstant(ZoneOffset.UTC).toEpochMilli()
+        } catch (_: DateTimeParseException) {
+            return RecentRequest.Unavailable
+        }
+        val durationMillis = request.nonNegativeLong("duration_ms") ?: return RecentRequest.Unavailable
+        val outcome = when (request.opt("status")) {
+            "success" -> RecentRequest.Outcome.SUCCESS
+            "failure" -> when (request.opt("error_type")) {
+                "rate_limited" -> RecentRequest.Outcome.RATE_LIMITED
+                "auth" -> RecentRequest.Outcome.AUTH
+                "transport" -> RecentRequest.Outcome.TRANSPORT
+                "cancelled" -> RecentRequest.Outcome.CANCELLED
+                else -> RecentRequest.Outcome.OTHER
+            }
+            else -> return RecentRequest.Unavailable
+        }
+        return RecentRequest.Completed(
+            completedAtMillis = completedAtMillis,
+            durationMillis = durationMillis,
+            outcome = outcome,
+            inputTokens = request.nonNegativeLong("input_tokens"),
+            outputTokens = request.nonNegativeLong("output_tokens"),
+            cachedTokens = request.nonNegativeLong("cached_tokens")
+        )
+    }
+
+    private fun JSONObject.nonNegativeLong(key: String): Long? = when (val value = opt(key)) {
+        is Int -> value.toLong().takeIf { it >= 0L }
+        is Long -> value.takeIf { it >= 0L }
+        else -> null
     }
 
     private fun JSONObject.optCleanString(key: String): String {

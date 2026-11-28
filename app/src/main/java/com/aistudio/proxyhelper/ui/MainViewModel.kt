@@ -96,6 +96,7 @@ data class MainUiState(
     val showSecurityKeyDialog: Boolean = false,
     val savingSecurityKeys: Boolean = false,
     val quotaChecking: Boolean = false,
+    val expandedQuotaAccountIds: Set<String> = emptySet(),
     val busyAccountId: String? = null,
     /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
     val bulkToggling: Boolean = false,
@@ -164,6 +165,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var runtimeJob: Job? = null
     private var runtimeInstallJob: Job? = null
+    // 这些序号只在 ViewModel 的主线程协程里读写。
+    private var serviceSnapshotSequence = 0L
+    private var appliedServiceSnapshotSequence = 0L
+    private var quotaDetectionSequence = 0L
     private var actionMonitorJob: Job? = null
     private var tavernResultJob: Job? = null
     private var proxyLaunchJob: Job? = null
@@ -231,7 +236,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     // 轻量探测成功即先判在线，明细交给下面的深抓补齐
-                    if (apiClient.probeHealth(_uiState.value.settings)) {
+                    val settings = _uiState.value.settings
+                    if (apiClient.probeHealth(settings) &&
+                        settings === _uiState.value.settings && appliedServiceSnapshotSequence == 0L
+                    ) {
                         _uiState.update {
                             it.copy(
                                 service = it.service.copy(online = true, checking = true),
@@ -303,6 +311,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun acceptServiceSnapshot(sequence: Long, settings: ProxySettings): Boolean {
+        if (sequence <= appliedServiceSnapshotSequence || settings !== _uiState.value.settings) {
+            return false
+        }
+        appliedServiceSnapshotSequence = sequence
+        return true
+    }
+
     fun refreshServiceStatus(silent: Boolean = false) {
         viewModelScope.launch {
             if (!silent) {
@@ -311,12 +327,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val currentSettings = _uiState.value.settings
             val wasOnline = _uiState.value.service.online
             val attempt = settingsRepo.deploymentId
+            val sequence = ++serviceSnapshotSequence
             val status = apiClient.fetchServiceStatus(currentSettings)
-            if (attempt != settingsRepo.deploymentId || currentSettings != _uiState.value.settings) return@launch
-            if (status.lastCheckedAt < _uiState.value.service.lastCheckedAt) return@launch
+            if (attempt != settingsRepo.deploymentId || currentSettings !== _uiState.value.settings) return@launch
+            if (sequence <= appliedServiceSnapshotSequence) return@launch
             if (!status.online && currentSettings.port == stoppingPort) return@launch
             if (attempt.isNotEmpty()) reconcileDeployment(attempt)
-            val idle = settingsRepo.deploymentId.isEmpty()
+            val reconciledAttempt = settingsRepo.deploymentId
+            if (reconciledAttempt.isNotEmpty() && reconciledAttempt != attempt) return@launch
+            val nextProxyHealthState = if (status.online) {
+                ProxyHealthState.ONLINE
+            } else {
+                probeFreshProxyHealth(currentSettings)
+            }
+            if (reconciledAttempt != settingsRepo.deploymentId) return@launch
+            if (!status.online && currentSettings.port == stoppingPort) return@launch
+            if (!acceptServiceSnapshot(sequence, currentSettings)) return@launch
+            val idle = reconciledAttempt.isEmpty()
             if (status.online && idle && attempt.isEmpty()) {
                 // 只有 /health 真的在线才算部署成功；命令发出（dispatch）绝不写这里
                 if (!_uiState.value.service.online) {
@@ -326,12 +353,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsRepo.deploySucceeded = true
                 OverlayState.deployStartedAt = 0L
             }
-            val nextProxyHealthState = if (status.online) {
-                ProxyHealthState.ONLINE
-            } else {
-                probeFreshProxyHealth(currentSettings)
-            }
-            if (currentSettings != _uiState.value.settings) return@launch
             _uiState.update {
                 it.copy(
                     service = status,
@@ -823,8 +844,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             refreshServiceStatus(silent = true)
                             return@launch
                         }
+                        val sequence = ++serviceSnapshotSequence
                         val status = apiClient.fetchServiceStatus(settings)
-                        if (status.online && settingsRepo.deploymentId.isEmpty()) {
+                        if (status.online && settingsRepo.deploymentId.isEmpty() &&
+                            acceptServiceSnapshot(sequence, settings)
+                        ) {
                             if (!_uiState.value.service.online) {
                                 LogCollector.append("[部署] verified online port=${settings.port}")
                             }
@@ -856,6 +880,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             refreshServiceStatus(silent = true)
                             return@launch
                         }
+                        val sequence = ++serviceSnapshotSequence
                         val status = apiClient.fetchServiceStatus(settings)
                         val released = withContext(Dispatchers.IO) {
                             try {
@@ -864,7 +889,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } catch (_: java.net.ConnectException) { true }
                             catch (_: java.io.IOException) { false }
                         }
-                        if (!status.online && released && recentLog.contains("[停服] 停止命令已执行完成")) {
+                        if (!status.online && released &&
+                            recentLog.contains("[停服] 停止命令已执行完成") && acceptServiceSnapshot(sequence, settings)
+                        ) {
                             LogCollector.append("[停服] 端口 ${settings.port} 已停止监听")
                             _uiState.update {
                                 it.copy(
@@ -1068,41 +1095,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshQuotaDetection(showToast: Boolean = true) {
         viewModelScope.launch {
+            val sequence = ++serviceSnapshotSequence
+            quotaDetectionSequence = sequence
             _uiState.update { it.copy(quotaChecking = true) }
-            val currentSettings = _uiState.value.settings
-            val status = apiClient.fetchServiceStatus(currentSettings)
-            if (!status.online && currentSettings.port == stoppingPort) {
-                _uiState.update { it.copy(quotaChecking = false) }
-                return@launch
+            try {
+                val currentSettings = _uiState.value.settings
+                val attempt = settingsRepo.deploymentId
+                val status = apiClient.fetchServiceStatus(currentSettings)
+                if (sequence != quotaDetectionSequence || attempt != settingsRepo.deploymentId) return@launch
+                if (!status.online && currentSettings.port == stoppingPort) return@launch
+                if (!acceptServiceSnapshot(sequence, currentSettings)) return@launch
+                if (status.online && attempt.isEmpty()) {
+                    settingsRepo.hasDeployed = true
+                    settingsRepo.deploySucceeded = true
+                    OverlayState.deployStartedAt = 0L
+                }
+                if (status.online && status.accounts.isNotEmpty()) {
+                    markImportConfirmed()
+                }
+                val msg = if (!showToast) {
+                    null
+                } else if (!status.online) {
+                    status.lastError ?: "反代服务未运行，请先到「反代」页启动服务"
+                } else if (status.lastError != null) {
+                    status.lastError
+                } else {
+                    val todayCalls = status.accounts.sumOf { it.todayTotalRequests }
+                    "已同步管理台数据：${status.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${status.models.size} 个"
+                }
+                _uiState.update {
+                    it.copy(
+                        service = status,
+                        hasDeployed = settingsRepo.hasDeployed,
+                        deploySucceeded = settingsRepo.deploySucceeded,
+                        snackbarMessage = msg ?: it.snackbarMessage
+                    )
+                }
+                updateOverlaySnapshot(status)
+            } finally {
+                if (sequence == quotaDetectionSequence) {
+                    _uiState.update { it.copy(quotaChecking = false) }
+                }
             }
-            if (status.online && settingsRepo.deploymentId.isEmpty()) {
-                settingsRepo.hasDeployed = true
-                settingsRepo.deploySucceeded = true
-                OverlayState.deployStartedAt = 0L
-            }
-            if (status.online && status.accounts.isNotEmpty()) {
-                markImportConfirmed()
-            }
-            val msg = if (!showToast) {
-                null
-            } else if (!status.online) {
-                status.lastError ?: "反代服务未运行，请先到「反代」页启动服务"
-            } else if (status.lastError != null) {
-                status.lastError
-            } else {
-                val todayCalls = status.accounts.sumOf { it.todayTotalRequests }
-                "已同步管理台数据：${status.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${status.models.size} 个"
-            }
-            _uiState.update {
-                it.copy(
-                    service = status,
-                    quotaChecking = false,
-                    hasDeployed = settingsRepo.hasDeployed,
-                    deploySucceeded = settingsRepo.deploySucceeded,
-                    snackbarMessage = msg ?: it.snackbarMessage
-                )
-            }
-            updateOverlaySnapshot(status)
         }
     }
 
@@ -1176,11 +1210,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setQuotaAccountsExpanded(accountIds: Set<String>, expanded: Boolean) {
+        _uiState.update {
+            it.copy(
+                expandedQuotaAccountIds = if (expanded) {
+                    it.expandedQuotaAccountIds + accountIds
+                } else {
+                    it.expandedQuotaAccountIds - accountIds
+                }
+            )
+        }
+    }
+
     fun deleteAccount(accountId: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(busyAccountId = accountId) }
             val (ok, msg) = apiClient.deleteAccount(_uiState.value.settings, accountId)
-            _uiState.update { it.copy(busyAccountId = null, snackbarMessage = msg) }
+            _uiState.update {
+                it.copy(
+                    busyAccountId = null,
+                    snackbarMessage = msg,
+                    expandedQuotaAccountIds = if (ok) {
+                        it.expandedQuotaAccountIds - accountId
+                    } else {
+                        it.expandedQuotaAccountIds
+                    }
+                )
+            }
             if (ok) refreshServiceStatus(silent = true)
         }
     }
@@ -1613,9 +1669,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         return@launch
                     }
+                    val sequence = ++serviceSnapshotSequence
                     val status = apiClient.fetchServiceStatus(settings)
                     if (tavernOperationSeq != opId) return@launch
-                    if (status.online && settingsRepo.deploymentId.isEmpty()) {
+                    if (status.online && settingsRepo.deploymentId.isEmpty() &&
+                        acceptServiceSnapshot(sequence, settings)
+                    ) {
                         if (!_uiState.value.service.online) {
                             LogCollector.append("[部署] verified online port=${settings.port}")
                         }

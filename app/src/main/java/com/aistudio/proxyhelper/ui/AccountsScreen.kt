@@ -46,7 +46,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -65,6 +64,7 @@ import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
+import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.overlay.OverlayState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -92,6 +92,7 @@ private val FALLBACK_DISPLAY_MODELS = listOf(
 fun AccountsScreen(
     uiState: MainUiState,
     onRefreshQuota: () -> Unit,
+    onSetQuotaAccountsExpanded: (Set<String>, Boolean) -> Unit,
     onOpenConsole: () -> Unit,
     onActivateAccount: (String) -> Unit,
     onToggleAccount: (String, Boolean?) -> Unit,
@@ -137,6 +138,7 @@ fun AccountsScreen(
         AccountsQuotaSectionCard(
             uiState = uiState,
             policy = policy,
+            onSetQuotaAccountsExpanded = onSetQuotaAccountsExpanded,
             onActivateAccount = onActivateAccount,
             onToggleAccount = onToggleAccount,
             onDetectAccount = onDetectAccount,
@@ -505,6 +507,7 @@ private fun QuotaSummaryTile(
 private fun AccountsQuotaSectionCard(
     uiState: MainUiState,
     policy: QuotaPolicySnapshot,
+    onSetQuotaAccountsExpanded: (Set<String>, Boolean) -> Unit,
     onActivateAccount: (String) -> Unit,
     onToggleAccount: (String, Boolean?) -> Unit,
     onDetectAccount: (String) -> Unit,
@@ -514,7 +517,7 @@ private fun AccountsQuotaSectionCard(
     val accounts = uiState.service.accounts
     var statusFilter by rememberSaveable { mutableStateOf("all") }
     var sectionExpanded by rememberSaveable { mutableStateOf(false) }
-    val expandedStateMap = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedAccountIds = uiState.expandedQuotaAccountIds
 
     val filteredAccounts = remember(accounts, statusFilter) {
         when (statusFilter) {
@@ -526,7 +529,7 @@ private fun AccountsQuotaSectionCard(
     }
 
     val allExpanded = filteredAccounts.isNotEmpty() && filteredAccounts.all { acc ->
-        expandedStateMap[acc.id] ?: (acc.id == uiState.service.activeAccountId)
+        acc.id in expandedAccountIds
     }
 
     ElevatedCard(
@@ -563,8 +566,7 @@ private fun AccountsQuotaSectionCard(
                     ) {
                         TextButton(
                             onClick = {
-                                val target = !allExpanded
-                                filteredAccounts.forEach { expandedStateMap[it.id] = target }
+                                onSetQuotaAccountsExpanded(filteredAccounts.map { it.id }.toSet(), !allExpanded)
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                         ) {
@@ -611,7 +613,7 @@ private fun AccountsQuotaSectionCard(
 
                 filteredAccounts.forEachIndexed { idx, acc ->
                     val isActive = acc.id == uiState.service.activeAccountId
-                    val expanded = expandedStateMap[acc.id] ?: isActive
+                    val expanded = acc.id in expandedAccountIds
                     AccountQuotaItemCard(
                         acc = acc,
                         isActive = isActive,
@@ -619,7 +621,7 @@ private fun AccountsQuotaSectionCard(
                         expanded = expanded,
                         allModels = uiState.service.models,
                         policy = policy,
-                        onToggleExpand = { expandedStateMap[acc.id] = !expanded },
+                        onToggleExpand = { onSetQuotaAccountsExpanded(setOf(acc.id), !expanded) },
                         onActivate = { onActivateAccount(acc.id) },
                         onToggleEnabled = { onToggleAccount(acc.id, !acc.enabled) },
                         onDetect = { onDetectAccount(acc.id) },
@@ -629,6 +631,40 @@ private fun AccountsQuotaSectionCard(
                     if (idx < filteredAccounts.lastIndex) {
                         Spacer(modifier = Modifier.height(2.dp))
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentRequestSummary(request: RecentRequest) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("最近请求", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        val style = MaterialTheme.typography.bodySmall
+        when (request) {
+            RecentRequest.Unavailable -> Text("暂无法读取最近请求，请点击「立即检测」重试", style = style)
+            RecentRequest.Unsupported -> Text("当前反代服务未提供最近请求", style = style)
+            RecentRequest.Empty -> Text("暂无最近请求", style = style)
+            is RecentRequest.Completed -> {
+                val completedAt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+                    .format(Date(request.completedAtMillis))
+                val errorLabel = when (request.outcome) {
+                    RecentRequest.Outcome.SUCCESS -> null
+                    RecentRequest.Outcome.RATE_LIMITED -> "限流"
+                    RecentRequest.Outcome.AUTH -> "认证失败"
+                    RecentRequest.Outcome.TRANSPORT -> "连接异常"
+                    RecentRequest.Outcome.CANCELLED -> "请求已取消"
+                    RecentRequest.Outcome.OTHER -> "其他错误"
+                }
+                val outcomeLabel = if (errorLabel == null) "成功" else "失败"
+                val input = request.inputTokens?.toString() ?: "未提供"
+                val output = request.outputTokens?.toString() ?: "未提供"
+                val cached = request.cachedTokens?.toString() ?: "未提供"
+                Text("$completedAt · $outcomeLabel · ${request.durationMillis} ms", style = style)
+                Text("输入 $input · 输出 $output · 缓存命中 $cached token", style = style)
+                if (errorLabel != null) {
+                    Text("错误类型：$errorLabel", style = style)
                 }
             }
         }
@@ -867,6 +903,8 @@ private fun AccountQuotaItemCard(
                     )
                 }
             }
+
+            RecentRequestSummary(acc.recentRequest)
 
             // ── 操作栏 ──
             FlowRow(

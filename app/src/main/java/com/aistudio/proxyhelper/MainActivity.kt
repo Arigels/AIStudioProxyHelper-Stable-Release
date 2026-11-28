@@ -575,6 +575,7 @@ fun AIStudioProxyApp(
                     MainActivity.TAB_ACCOUNTS -> AccountsScreen(
                         uiState = uiState,
                         onRefreshQuota = { viewModel.refreshQuotaDetection(showToast = true) },
+                        onSetQuotaAccountsExpanded = viewModel::setQuotaAccountsExpanded,
                         onOpenConsole = {
                             TermuxBridge.openUrl(context, uiState.settings.localBaseUrl)
                         },
