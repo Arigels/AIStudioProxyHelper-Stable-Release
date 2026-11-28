@@ -681,38 +681,6 @@ class ProxyApiClient {
         }
     }
 
-    suspend fun testModelsEndpoint(settings: ProxySettings): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            val apiKey = settings.webPassword.takeIf { it.isNotBlank() } ?: settings.apiTestKey
-            val req = Request.Builder()
-                .url("${settings.localBaseUrl}/v1beta/models")
-                .header("x-goog-api-key", apiKey)
-                .get()
-                .build()
-            return@withContext try {
-                actionClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        val arr = JSONObject(body).optJSONArray("models")
-                        val count = arr?.length() ?: 0
-                        val preview = buildList {
-                            if (arr != null) {
-                                for (i in 0 until minOf(count, 4)) {
-                                    val n = arr.optJSONObject(i)?.optCleanString("name")?.removePrefix("models/")
-                                    if (!n.isNullOrBlank()) add(n)
-                                }
-                            }
-                        }.joinToString("、")
-                        true to "连接正常！获取到 $count 个可用模型${if (preview.isNotBlank()) "（如 $preview 等）" else ""}"
-                    } else {
-                        false to extractErrorMessage(body, resp.code)
-                    }
-                }
-            } catch (e: Exception) {
-                false to "无法连接到 ${settings.localBaseUrl}：${e.message ?: "服务未启动"}"
-            }
-        }
-
     private fun Request.Builder.applyWebAuth(settings: ProxySettings): Request.Builder {
         val pwd = settings.webPassword.trim()
         if (pwd.isNotEmpty()) {

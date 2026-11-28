@@ -128,28 +128,6 @@ object TermuxBridge {
     private const val MAINTAINED_BRANCH = "termux-server"
     private const val MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
-    const val URL_AISTUDIO = "https://aistudio.google.com/"
-
-    // 国内可访问的浏览器与扩展下载渠道
-    const val URL_EDGE_ANDROID = "https://www.microsoft.com/zh-cn/edge/download"
-    const val URL_COOKIE_EDITOR_EDGE =
-        "https://microsoftedge.microsoft.com/addons/detail/cookieeditor/neaplmfkghagebokkhpjpoebhdledlfi?hl=zh-CN"
-    const val URL_FIREFOX_ANDROID = "https://www.mozilla.org/zh-CN/firefox/android/"
-    const val URL_FIREFOX_PLAY_STORE =
-        "https://play.google.com/store/apps/details?id=org.mozilla.firefox"
-    const val URL_FIREFOX_ARCHIVE = "https://archive.mozilla.org/pub/fenix/releases/"
-    const val URL_COOKIE_EDITOR = "https://addons.mozilla.org/zh-CN/firefox/addon/cookie-editor/"
-    // 安卓版火狐要从 AMO 的 android 专区进，桌面页在手机上只会给 .xpi 下载
-    const val URL_COOKIE_EDITOR_FIREFOX_ANDROID =
-        "https://addons.mozilla.org/zh-CN/android/addon/cookie-editor/"
-    const val PACKAGE_EDGE = "com.microsoft.emmx"
-    const val PACKAGE_EDGE_BETA = "com.microsoft.emmx.beta"
-    const val PACKAGE_EDGE_CANARY = "com.microsoft.emmx.canary"
-    const val PACKAGE_FIREFOX = "org.mozilla.firefox"
-    const val PACKAGE_FIREFOX_BETA = "org.mozilla.firefox_beta"
-    const val PACKAGE_FIREFOX_NIGHTLY = "org.mozilla.fenix"
-    const val PACKAGE_FENNEC = "org.mozilla.fennec_fdroid"
-    const val PACKAGE_LEMUR = "com.lemurbrowser.exts"
 
     /**
      * Build the command shared by Termux dispatch and manual copying.
@@ -426,43 +404,6 @@ object TermuxBridge {
         }
     }
 
-    /** 先解析一次，确认这个包真的能打开该 URL，避免 startActivity 静默失败后无声回退。 */
-    fun canOpenUrl(context: Context, url: String, packageName: String? = null): Boolean {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            packageName?.takeIf { it.isNotBlank() }?.let { setPackage(it) }
-        }
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.queryIntentActivities(
-                    intent,
-                    PackageManager.ResolveInfoFlags.of(0)
-                ).isNotEmpty()
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.queryIntentActivities(intent, 0).isNotEmpty()
-            }
-        }.getOrDefault(false)
-    }
-
-    /** 指定用某个浏览器打开链接（如 Edge / 火狐），避免被系统默认浏览器截走；失败则回退系统默认打开。 */
-    fun openUrlInPackage(context: Context, url: String, packageName: String?): Boolean {
-        if (!packageName.isNullOrBlank()) {
-            if (canOpenUrl(context, url, packageName)) {
-                val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    setPackage(packageName)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                val ok = runCatching { context.startActivity(targeted) }.isSuccess
-                if (ok) return true
-                LogCollector.append("[浏览器] 定向打开 $packageName 失败，回退默认浏览器")
-            } else {
-                LogCollector.append("[浏览器] $packageName 无法解析 $url，回退默认浏览器")
-            }
-        }
-        openUrl(context, url)
-        return false
-    }
-
     /** 执行任意 shell 命令（供 AI 助手排障使用），输出会回传到 App 日志。 */
     fun runRawCommand(context: Context, command: String): Boolean {
         if (command.isBlank()) return false
@@ -602,18 +543,6 @@ object TermuxBridge {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
             else context.startService(intent)
         }.getOrNull() != null
-    }
-
-    /** 尝试直接打开指定包名的 App（如已安装的火狐）。 */
-    fun launchPackage(context: Context, packageName: String): Boolean {
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            context.startActivity(intent)
-            true
-        } catch (_: Exception) {
-            false
-        }
     }
 
     private fun normalizeDirExpr(raw: String): String {

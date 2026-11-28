@@ -118,14 +118,6 @@ class AgentEngine {
         return if (config.useLocalProxy) chatLocalGemini(config, history) else chatOpenAi(config, history)
     }
 
-    /** 简单连通性测试：发一句最短请求，返回模型的原话。 */
-    fun ping(config: AgentConfig): String {
-        val history = listOf("user" to "只回复两个字：正常")
-        val reply = chat(config, history).trim()
-        if (reply.isEmpty()) throw IllegalStateException("接口返回内容为空")
-        return reply.take(80)
-    }
-
     /** 拉取可用模型列表：本机反代走 Gemini 协议，外部走 OpenAI 兼容 /models。 */
     fun listModels(config: AgentConfig): List<String> {
         val candidates: List<Pair<String, Map<String, String>>> = if (config.useLocalProxy) {

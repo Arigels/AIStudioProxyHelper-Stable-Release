@@ -72,8 +72,6 @@ data class MainUiState(
     val agentLocalModel: String = "",
     val agentLocalKey: String = "",
     val agentRunning: Boolean = false,
-    val agentTesting: Boolean = false,
-    val agentTestResult: String? = null,
     val agentFetchingModels: Boolean = false,
     val agentCustomModels: List<String> = emptyList(),
     val agentLocalModels: List<String> = emptyList(),

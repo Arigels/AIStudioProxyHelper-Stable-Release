@@ -24,11 +24,6 @@ data class EnvironmentStatus(
     val termuxInstalled: Boolean = false,
     val termuxVersionName: String? = null,
     val termuxRunCommandGranted: Boolean = false,
-    val firefoxInstalled: Boolean = false,
-    val firefoxPackage: String? = null,
-    val edgeInstalled: Boolean = false,
-    val edgePackage: String? = null,
-    val lemurInstalled: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
     val lanIpAddress: String? = null
 )
