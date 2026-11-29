@@ -152,7 +152,8 @@ data class TermuxOperation(
     val title: String,
     val time: Long,
     val result: String = "正在等待 Termux 执行。",
-    val failed: Boolean = false
+    val failed: Boolean = false,
+    val exitCode: Int? = null
 )
 
 data class ServiceStatus(
@@ -189,7 +190,7 @@ enum class RuntimeAction(val argument: String) {
     RETRY_INSTALL("retry-install")
 }
 
-enum class RuntimePlayback { ON, OFF, CHECKING, UNKNOWN }
+enum class RuntimePlayback { ON, OFF, UNKNOWN }
 enum class RuntimeInstall { NONE, PENDING, RUNNING, FAILED }
 
 data class RuntimeReport(
@@ -200,7 +201,8 @@ data class RuntimeReport(
     val playback: RuntimePlayback,
     val install: RuntimeInstall,
     val wakeRequestSucceeded: Boolean?,
-    val operationFailed: Boolean
+    val operationFailed: Boolean,
+    val installPhase: String? = null
 )
 
 data class PublicNetworkRisk(

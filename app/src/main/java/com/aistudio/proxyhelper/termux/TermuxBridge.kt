@@ -34,7 +34,7 @@ enum class TermuxDependencyCommand(val shellCommand: String) {
 }
 
 sealed class TermuxCommandOutcome {
-    data class Exited(val exitCode: Int) : TermuxCommandOutcome()
+    data class Exited(val exitCode: Int, val tavernBusy: Boolean = false) : TermuxCommandOutcome()
     data object ExternalAppsDisabled : TermuxCommandOutcome()
     data class TermuxError(val err: Int, val message: String) : TermuxCommandOutcome()
     data object Unconfirmed : TermuxCommandOutcome()
@@ -72,12 +72,12 @@ object TermuxBridge {
         flock -n -E 75 9
         lock_result=${'$'}?
         if [ "${'$'}lock_result" -eq 75 ]; then
+            printf '%s\n' ASPH_TAVERN_BUSY
             exit 75
         fi
         [ "${'$'}lock_result" -eq 0 ] || exit 70
-        bash -c "${'$'}1" </dev/null >/dev/null 2>&1 9>&-
-        result=${'$'}?
-        [ "${'$'}result" -eq 0 ] || exit 71
+        "${'$'}PREFIX/bin/bash" -ic "${'$'}1" </dev/null >&2 9>&-
+        exit "${'$'}?"
     """.trimIndent()
 
     private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
@@ -102,7 +102,9 @@ object TermuxBridge {
                         TermuxCommandOutcome.TermuxError(err, errmsg)
                     }
                 }
-                exitCode != null -> TermuxCommandOutcome.Exited(exitCode)
+                exitCode != null -> TermuxCommandOutcome.Exited(
+                    exitCode, exitCode == 75 && result.getString("stdout").orEmpty().trim() == "ASPH_TAVERN_BUSY"
+                )
                 else -> TermuxCommandOutcome.Unconfirmed
             }
             deferred.complete(outcome)
@@ -118,23 +120,34 @@ object TermuxBridge {
             "if (( SECONDS - last >= 3 )); then last=\$SECONDS; " +
             "printf '%s\\n' \"\$line\" | curl --noproxy '*' -s -m 2 --data-binary @- " +
             "http://127.0.0.1:8099/log >/dev/null; fi; done)"
-    private fun captureOutput(command: String, progress: Boolean = false, operationId: String = ""): String {
+    private fun captureOutput(
+        command: String,
+        progress: Boolean = false,
+        operationId: String = "",
+        privateDiagnostics: Boolean = false
+    ): String {
         val progressPipe = if (progress) PROGRESS_TEE else ""
         val operationUrl = "http://127.0.0.1:8099/operation/$operationId"
+        val diagnosticTail = if (privateDiagnostics) "tail -c 8192 | " else ""
         val summaryPipe = if (operationId.isEmpty()) "" else
-            " >(declare -A seen; while IFS= read -r line; do " +
+            " >(exec >/dev/null 2>&1; declare -A seen; $diagnosticTail" +
+                "while IFS= read -r -n 1024 line || [ -n \"\$line\" ]; do " +
                 "case \"\${line,,}\" in " +
                 "*'[停服] 无法确认'*) key=target ;; " +
                 "*'permission denied'*|*'operation not permitted'*|*'权限不足'*) key=permission ;; " +
                 "*'address already in use'*) key=port ;; " +
                 "*'no such file'*|*'command not found'*) key=missing ;; " +
                 "*'connection refused'*|*'could not resolve'*|*'timed out'*) key=network ;; " +
-                "*'[start]'*) key=start ;; *error*|*failed*|*失败*) key=error ;; *) continue ;; esac; " +
+                "*'[start]'*) key=start ;; *'could not get lock'*|*'unable to acquire'*|*error*|*failed*|*失败*) key=error ;; *) continue ;; esac; " +
                 "if [ -z \"\${seen[\$key]}\" ]; then seen[\$key]=1; " +
                 "curl --noproxy '*' -s -m 2 --data-binary \"\$key\" '$operationUrl/line' >/dev/null 2>&1; " +
                 "fi; done)"
         val exitReport = if (operationId.isEmpty()) "" else
             "curl --noproxy '*' -s -m 3 --data-binary \"\$rc\" '$operationUrl/exit' >/dev/null 2>&1; "
+        if (privateDiagnostics) {
+            // Keep the Termux callback payload on stdout.
+            return "($command) 2> ${summaryPipe.trimStart()}; rc=\$?; " + exitReport + "exit \"\$rc\""
+        }
         val generalLog = " >(tail -c 65536 | { payload=\$(cat); printf '%s\\n' \"\$payload\" | curl --noproxy '*' -s -m 5 --data-binary @- " +
             "http://127.0.0.1:8099/log >/dev/null 2>&1; })"
         return "($command) 2>&1 | tee$generalLog$progressPipe$summaryPipe; rc=\${PIPESTATUS[0]}; " +
@@ -347,16 +360,15 @@ object TermuxBridge {
      */
     fun startProxyWithoutStop(
         context: Context,
-        settings: ProxySettings
+        settings: ProxySettings,
+        operationId: String
     ): TermuxDispatchResult {
         val dirExpr = normalizeDirExpr(settings.installDir)
         val port = settings.port.coerceIn(1024, 65535)
         val envExports = buildEnvExports(settings, port)
         val core = "[ -d $dirExpr ] || exit 1; " +
             buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime = true)
-        val script = "( ${captureOutput(core)} ); rc=\$?; " +
-            "if [ \"\$rc\" -ne 0 ]; then curl --noproxy '*' -s -m 3 --data-binary '[启动] 启动失败' " +
-            "http://127.0.0.1:8099/log >/dev/null; fi; exit \"\$rc\""
+        val script = captureOutput(core, operationId = operationId)
         return if (dispatchCommand(context, script, background = true)) {
             TermuxDispatchResult.SentToTermux
         } else {
@@ -468,7 +480,11 @@ object TermuxBridge {
     ): TavernDispatchHandle {
         return dispatchTrackedCommand(
             context = context,
-            arguments = arrayOf("-c", TAVERN_START_SCRIPT, "b04-tavern", commandSnapshot),
+            arguments = arrayOf(
+                "--noprofile", "--norc", "-c",
+                captureOutput(TAVERN_START_SCRIPT, operationId = requestId, privateDiagnostics = true),
+                "b02-tavern", commandSnapshot
+            ),
             requestId = requestId,
             label = TAVERN_COMMAND_LABEL
         )
@@ -548,7 +564,12 @@ object TermuxBridge {
         }
     }
 
-    suspend fun runRuntimeCommand(context: Context, script: String, timeoutMillis: Long): TermuxRuntimeResult {
+    suspend fun runRuntimeCommand(
+        context: Context,
+        script: String,
+        timeoutMillis: Long,
+        operationId: String? = null
+    ): TermuxRuntimeResult {
         if (context.checkSelfPermission(PERMISSION_RUN_COMMAND) != PackageManager.PERMISSION_GRANTED) {
             return TermuxRuntimeResult(accessUnavailable = true)
         }
@@ -561,7 +582,9 @@ object TermuxBridge {
         val callback = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or mutable)
         TermuxResultReceiver.pending[requestId] = result
         try {
-            if (!dispatchCommand(context, script, background = true, callback = callback)) {
+            val command = if (operationId == null) script else
+                captureOutput(script, operationId = operationId, privateDiagnostics = true)
+            if (!dispatchCommand(context, command, background = true, callback = callback)) {
                 return TermuxRuntimeResult(accessUnavailable = true)
             }
             return withTimeoutOrNull(timeoutMillis) { result.await() } ?: TermuxRuntimeResult()

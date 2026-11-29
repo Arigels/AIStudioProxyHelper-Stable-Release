@@ -11,8 +11,10 @@ import java.util.concurrent.ConcurrentHashMap
 data class TermuxRuntimeResult(
     val report: RuntimeReport? = null,
     val accessUnavailable: Boolean = false,
-    val commandFailed: Boolean = false
-)
+    val exitCode: Int? = null
+) {
+    val commandFailed: Boolean get() = exitCode?.let { it != 0 } == true
+}
 
 class TermuxResultReceiver : BroadcastReceiver() {
     companion object {
@@ -28,10 +30,10 @@ class TermuxResultReceiver : BroadcastReceiver() {
             result.getInt("err", Activity.RESULT_OK) != Activity.RESULT_OK -> TermuxRuntimeResult(
                 accessUnavailable = result.getString("errmsg").orEmpty().contains("allow-external-apps")
             )
-            result.containsKey("exitCode") && result.getInt("exitCode") != 0 ->
-                TermuxRuntimeResult(commandFailed = true)
-            result.containsKey("exitCode") ->
-                TermuxRuntimeResult(report = SilentKeepaliveCommands.parseReport(result.getString("stdout").orEmpty()))
+            result.containsKey("exitCode") -> TermuxRuntimeResult(
+                report = SilentKeepaliveCommands.parseReport(result.getString("stdout").orEmpty()),
+                exitCode = result.getInt("exitCode")
+            )
             else -> TermuxRuntimeResult()
         }
         request.complete(parsed)

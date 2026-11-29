@@ -116,6 +116,7 @@ fun SetupScreen(
 ) {
     val context = LocalContext.current
     val env = uiState.environment
+    var selectedOutputId by rememberSaveable { mutableStateOf<String?>(null) }
     fun triggerAction(action: TermuxAction) {
         when {
             !env.termuxInstalled -> onOpenTermux()
@@ -147,14 +148,17 @@ fun SetupScreen(
             onSaveTavernCommand = onSaveTavernCommand,
             onClearTavernCommand = onClearTavernCommand,
             onLaunchTavernAndProxy = onLaunchTavernAndProxy,
-            onProxyAction = ::triggerAction
+            onProxyAction = ::triggerAction,
+            onViewOutput = { selectedOutputId = it }
         )
-        RecentOperationOutput(uiState)
+        RecentOperationOutput(uiState, selectedOutputId) { selectedOutputId = it }
         if (uiState.clientConnectionConfirmed) {
             RuntimeRecommendationsCard(
                 report = uiState.runtimeReport,
-                checking = uiState.runtimeChecking,
+                action = uiState.runtimeAction,
                 feedback = uiState.runtimeFeedback,
+                outputId = uiState.operations.firstOrNull { it.id == uiState.runtimeOutputId && it.failed }?.id,
+                onViewOutput = { selectedOutputId = it },
                 onAction = onRuntimeAction,
                 onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
             )
@@ -733,8 +737,11 @@ private fun AdvancedSettingsCard(
 }
 
 @Composable
-private fun RecentOperationOutput(uiState: MainUiState) {
-    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+private fun RecentOperationOutput(
+    uiState: MainUiState,
+    selectedId: String?,
+    onSelect: (String?) -> Unit
+) {
     val outputs by LogCollector.operationOutputs.collectAsState()
     val latest = uiState.operations.firstOrNull()
     val failure = uiState.operations.firstOrNull { it.failed }
@@ -750,12 +757,12 @@ private fun RecentOperationOutput(uiState: MainUiState) {
                 Text("暂无操作输出")
             } else {
                 Text(latest.result)
-                TextButton(onClick = { selectedId = latest.id }) {
+                TextButton(onClick = { onSelect(latest.id) }) {
                     Text("查看本次输出")
                 }
                 if (failure != null && failure.id != latest.id) {
                     Text(failure.result)
-                    TextButton(onClick = { selectedId = failure.id }) {
+                    TextButton(onClick = { onSelect(failure.id) }) {
                         Text("查看本次输出")
                     }
                 }
@@ -766,7 +773,7 @@ private fun RecentOperationOutput(uiState: MainUiState) {
         val output = outputs[selected.id]
         val time = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(selected.time))
         AlertDialog(
-            onDismissRequest = { selectedId = null },
+            onDismissRequest = { onSelect(null) },
             title = { Text(selected.title) },
             text = {
                 Column(
@@ -775,12 +782,12 @@ private fun RecentOperationOutput(uiState: MainUiState) {
                 ) {
                     Text("操作时间 $time")
                     Text("结果 ${selected.result}")
-                    val exitCode = output?.exitCode
+                    val exitCode = output?.exitCode ?: selected.exitCode
                     Text(if (exitCode == null) "尚未收到退出码" else "退出码 $exitCode")
                     Text(output?.lines.orEmpty().joinToString("\n").ifBlank { "暂无本次输出" })
                 }
             },
-            confirmButton = { TextButton(onClick = { selectedId = null }) { Text("关闭") } }
+            confirmButton = { TextButton(onClick = { onSelect(null) }) { Text("关闭") } }
         )
     }
 }
@@ -792,7 +799,8 @@ private fun RestartProxyCard(
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
     onLaunchTavernAndProxy: () -> Unit,
-    onProxyAction: (TermuxAction) -> Unit
+    onProxyAction: (TermuxAction) -> Unit,
+    onViewOutput: (String) -> Unit
 ) {
     val context = LocalContext.current
     val savedCommand = uiState.tavernStartCommand
@@ -1035,6 +1043,11 @@ private fun RestartProxyCard(
                 }
             }
 
+            val tavernFailureId = uiState.operations.firstOrNull { it.id == uiState.tavernOutputId && it.failed }?.id
+            if (tavernFailureId != null) {
+                TextButton(onClick = { onViewOutput(tavernFailureId) }) { Text("查看本次输出") }
+            }
+
             uiState.proxyLaunchStatusText?.let { proxyStatusText ->
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
@@ -1047,6 +1060,10 @@ private fun RestartProxyCard(
                         modifier = Modifier.padding(10.dp)
                     )
                 }
+            }
+            val proxyFailureId = uiState.operations.firstOrNull { it.id == uiState.tavernProxyOutputId && it.failed }?.id
+            if (proxyFailureId != null) {
+                TextButton(onClick = { onViewOutput(proxyFailureId) }) { Text("查看本次输出") }
             }
 
             if (isConfirmedOffline) {
@@ -1317,12 +1334,15 @@ private fun NextStepsCard(
 @Composable
 private fun RuntimeRecommendationsCard(
     report: RuntimeReport?,
-    checking: Boolean,
+    action: RuntimeAction?,
     feedback: String?,
+    outputId: String?,
+    onViewOutput: (String) -> Unit,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
     val typography = MaterialTheme.typography
+    val checking = action != null
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
@@ -1355,11 +1375,10 @@ private fun RuntimeRecommendationsCard(
             HorizontalDivider()
             Text("静音保活", style = typography.titleSmall)
             Text("默认随 Termux 启动，由 Termux 循环播放静音音轨，可能增加耗电。", style = typography.bodySmall)
-            val playbackText = when (if (checking) RuntimePlayback.CHECKING else report?.playback) {
-                RuntimePlayback.ON -> "已开启"
-                RuntimePlayback.OFF -> "已关闭"
-                RuntimePlayback.CHECKING -> "正在确认"
-                else -> "状态未知"
+            val playbackText = when (if (checking) null else report?.playback) {
+                RuntimePlayback.ON -> "当前运行中"
+                RuntimePlayback.OFF -> "当前未运行"
+                else -> "当前运行状态待确认"
             }
             Text(playbackText, style = typography.bodySmall)
             report?.silentEnabled?.let { enabled ->
@@ -1367,21 +1386,25 @@ private fun RuntimeRecommendationsCard(
                 OutlinedButton(
                     onClick = { onAction(if (enabled) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
                     enabled = !checking
-                ) { Text(if (enabled) "关闭静音保活" else "重新开启静音保活") }
+                ) { Text(if (enabled) "关闭静音保活" else "开启静音保活") }
             }
+            val progress = when {
+                action == RuntimeAction.SILENT_OFF -> "正在关闭静音保活…"
+                report?.install == RuntimeInstall.RUNNING -> "正在安装静音播放器…"
+                checking -> "正在检查 Termux 外部调用…"
+                else -> null
+            }
+            if (progress != null) Text(progress, style = typography.bodySmall)
             when (report?.install) {
-                RuntimeInstall.RUNNING ->
-                    Text("正在 Termux 中安装静音播放器。", style = typography.bodySmall)
                 RuntimeInstall.PENDING -> if (report?.silentEnabled == true) {
                     OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = !checking) {
                         Text("安装静音播放器")
                     }
                 }
                 RuntimeInstall.FAILED -> {
-                    Text(
-                        "现象：静音播放器未安装成功。\n原因：可能是网络、存储空间或 Termux 正在安装其他软件。\n下一步：检查后点击「重试安装」。",
-                        style = typography.bodySmall
-                    )
+                    if (feedback == null && report?.silentEnabled == true) {
+                        Text("静音播放器安装失败，请查看本次输出。", style = typography.bodySmall)
+                    }
                     OutlinedButton(
                         onClick = { onAction(RuntimeAction.RETRY_INSTALL) },
                         enabled = !checking && report?.silentEnabled == true
@@ -1396,6 +1419,9 @@ private fun RuntimeRecommendationsCard(
                 )
             }
             if (feedback != null) Text(feedback, style = typography.bodySmall)
+            if (outputId != null) {
+                TextButton(onClick = { onViewOutput(outputId) }) { Text("查看本次输出") }
+            }
             if (report == null || !report.initialized || report.install == RuntimeInstall.RUNNING ||
                 report.playback == RuntimePlayback.UNKNOWN || feedback != null
             ) {
