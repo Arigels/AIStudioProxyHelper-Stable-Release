@@ -89,16 +89,16 @@ import com.aistudio.proxyhelper.ui.ImportScreen
 import com.aistudio.proxyhelper.ui.MainViewModel
 import com.aistudio.proxyhelper.ui.PermissionWizardDialog
 import com.aistudio.proxyhelper.ui.SetupScreen
+import com.aistudio.proxyhelper.ui.TermuxActionHandoff
 import com.aistudio.proxyhelper.ui.UsageScreen
 import com.aistudio.proxyhelper.ui.theme.AIStudioProxyTheme
 
 class MainActivity : ComponentActivity() {
 
-    /** 与 Compose 里的 viewModel() 共用同一个 ViewModelStore Owner，保证悬浮窗入口能直接触发部署 */
+    /** Compose 和悬浮窗请求使用同一个 ViewModel。 */
     private val appViewModel: MainViewModel by lazy {
         ViewModelProvider(this)[MainViewModel::class.java]
     }
-    private var deployRequested by mutableStateOf(false)
     private var requestedTab by mutableStateOf<Int?>(null)
 
     /** 上一次按下返回键的时刻（单调计时），用于判断两秒内是否连按 */
@@ -127,9 +127,7 @@ class MainActivity : ComponentActivity() {
                     activity = this@MainActivity,
                     viewModel = appViewModel,
                     requestedTab = requestedTab,
-                    onTabHandled = { requestedTab = null },
-                    deployRequested = deployRequested,
-                    onDeployHandled = { deployRequested = false }
+                    onTabHandled = { requestedTab = null }
                 )
             }
         }
@@ -151,7 +149,7 @@ class MainActivity : ComponentActivity() {
         handleLaunchIntent(intent)
     }
 
-    /** 消费悬浮窗的一次性页面或部署请求。 */
+    /** 将悬浮窗请求转交给 ViewModel，并切到反代页。 */
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
         val tab = intent.getIntExtra(EXTRA_TAB, -1)
@@ -159,16 +157,18 @@ class MainActivity : ComponentActivity() {
             requestedTab = tab
             intent.removeExtra(EXTRA_TAB)
         }
-        if (intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested) {
-            OverlayState.deployRequested = false
-            intent.removeExtra(EXTRA_DEPLOY_NOW)
-            requestedTab = TAB_SETUP
-            deployRequested = true
+        val deploy = intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested
+        val start = intent.getBooleanExtra(EXTRA_START_SERVICE, false)
+        val action = when {
+            deploy -> TermuxAction.INSTALL_AND_START
+            start -> TermuxAction.START_SERVICE
+            else -> return
         }
-        if (intent.getBooleanExtra(EXTRA_START_SERVICE, false)) {
-            intent.removeExtra(EXTRA_START_SERVICE)
-            appViewModel.startServiceFromOverlay()
-        }
+        appViewModel.queueOverlayRequest(action)
+        if (deploy) OverlayState.deployRequested = false
+        intent.removeExtra(EXTRA_DEPLOY_NOW)
+        intent.removeExtra(EXTRA_START_SERVICE)
+        requestedTab = TAB_SETUP
     }
 
     companion object {
@@ -198,9 +198,7 @@ private fun AIStudioProxyApp(
     activity: MainActivity,
     viewModel: MainViewModel = viewModel(),
     requestedTab: Int? = null,
-    onTabHandled: () -> Unit = {},
-    deployRequested: Boolean = false,
-    onDeployHandled: () -> Unit = {}
+    onTabHandled: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -254,7 +252,8 @@ private fun AIStudioProxyApp(
     }
 
     val requestTermuxPermission: () -> Unit = request@{
-        if (uiState.applyingTermuxPermission || uiState.checkingTermux) return@request
+        val permissionState = viewModel.uiState.value
+        if (permissionState.applyingTermuxPermission || permissionState.checkingTermux) return@request
         val environment = viewModel.refreshEnvironment()
         when {
             !environment.termuxInstalled ->
@@ -303,20 +302,10 @@ private fun AIStudioProxyApp(
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)
     }
 
-    LaunchedEffect(deployRequested, showWizard, showDisclaimer) {
-        if (deployRequested && !showWizard && !showDisclaimer) {
-            onDeployHandled()
-            val env = viewModel.refreshEnvironment()
-            when {
-                !env.termuxInstalled -> TermuxBridge.downloadTermux(context)
-                !env.termuxRunCommandGranted -> requestTermuxPermission()
-                else -> viewModel.startDeployFromOverlay()
-            }
-        }
-    }
+    var overlayRequestsResumed by remember(lifecycleOwner) { mutableStateOf(false) }
 
     // 从 Termux / 系统设置返回时先同步悬浮窗，再刷新 UI 状态，确保按钮立刻变成「开启/关闭」
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (Settings.canDrawOverlays(context)) {
@@ -331,11 +320,33 @@ private fun AIStudioProxyApp(
                     viewModel.setTermuxPermissionRequest(false)
                 }
                 viewModel.refreshServiceStatus(silent = true)
+                overlayRequestsResumed = true
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                overlayRequestsResumed = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(
+        uiState.pendingOverlayAction,
+        uiState.environmentLoaded,
+        uiState.applyingTermuxPermission,
+        uiState.checkingTermux,
+        uiState.termuxExternalCall,
+        overlayRequestsResumed,
+        showWizard,
+        showDisclaimer
+    ) {
+        if (!overlayRequestsResumed || showWizard || showDisclaimer) return@LaunchedEffect
+        when (viewModel.handlePendingOverlayRequest()) {
+            TermuxActionHandoff.NEEDS_INSTALL -> TermuxBridge.downloadTermux(context)
+            TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
+            TermuxActionHandoff.WAITING, TermuxActionHandoff.COMMAND,
+            TermuxActionHandoff.VPN_CONFIRMATION, TermuxActionHandoff.FINISHED -> Unit
         }
     }
 

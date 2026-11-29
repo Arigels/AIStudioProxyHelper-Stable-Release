@@ -53,6 +53,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 enum class TermuxExternalCallState { UNKNOWN, DISABLED, UNCONFIRMED, READY }
 
+internal enum class TermuxActionHandoff {
+    WAITING, COMMAND, VPN_CONFIRMATION, NEEDS_INSTALL, NEEDS_PERMISSION, FINISHED
+}
+
 enum class DependencySetupPhase { READY, RUNNING, UNCONFIRMED, CHECKING, RECHECK }
 
 data class DependencySetup(
@@ -94,6 +98,7 @@ data class MainUiState(
     val applyingTermuxPermission: Boolean = false,
     val environmentLoaded: Boolean = false,
     val activeProxyAction: TermuxAction? = null,
+    val pendingOverlayAction: TermuxAction? = null,
     val operations: List<TermuxOperation> = emptyList(),
     val awaitingConfirmation: Boolean = false,
     val deployMessage: String = "",
@@ -492,7 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.deploying -> "正在${phase.label}，编译阶段没输出是正常的，请耐心等"
             !termuxInstalled -> "请下载 Termux。"
             !state.deploySucceeded -> "点「一键部署反代」开始"
-            else -> "反代尚未启动，进入App点击「重启反代」重新拉起服务"
+            else -> "反代尚未启动，请在反代页点击「启动反代」。"
         }
 
         if (status.online) {
@@ -638,14 +643,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         executeTermuxActionInternal(action, skipVpnCheck = false)
     }
 
-    /** 悬浮窗和页面共用权限、联网检查及在途状态。 */
-    fun startDeployFromOverlay() {
-        executeTermuxActionInternal(TermuxAction.INSTALL_AND_START, skipVpnCheck = false)
+    internal fun queueOverlayRequest(action: TermuxAction) {
+        _uiState.update { state ->
+            if (state.pendingOverlayAction == null) state.copy(pendingOverlayAction = action) else state
+        }
     }
 
-    /** 悬浮窗「启动反代」入口 */
-    fun startServiceFromOverlay() {
-        executeTermuxActionInternal(TermuxAction.START_SERVICE, skipVpnCheck = true)
+    internal fun handlePendingOverlayRequest(): TermuxActionHandoff {
+        val action = _uiState.value.pendingOverlayAction
+        if (!foreground || action == null) return TermuxActionHandoff.WAITING
+
+        val result = executeTermuxActionInternal(
+            action,
+            skipVpnCheck = action == TermuxAction.START_SERVICE,
+            fromOverlay = true
+        )
+        if (result != TermuxActionHandoff.WAITING) {
+            _uiState.update { it.copy(pendingOverlayAction = null) }
+        }
+        return result
     }
 
     /** 用户确认「VPN 已开启」后，继续执行挂起的部署动作。 */
@@ -780,15 +796,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun executeTermuxActionInternal(
         action: TermuxAction,
         skipVpnCheck: Boolean,
-        restart: Boolean = false
-    ) {
+        restart: Boolean = false,
+        fromOverlay: Boolean = false
+    ): TermuxActionHandoff {
+        if (fromOverlay && !_uiState.value.environmentLoaded) return TermuxActionHandoff.WAITING
         val ctx = getApplication<Application>()
         val settings = _uiState.value.settings
         val env = refreshEnvironment()
 
         val deploy = action == TermuxAction.INSTALL_AND_START
         val state = _uiState.value
-        if (deploy && (state.checkingTermux || state.dependencySetup != null || settingsRepo.deploymentId.isNotEmpty())) return
+        if (fromOverlay && (state.applyingTermuxPermission || state.checkingTermux)) {
+            return TermuxActionHandoff.WAITING
+        }
         if (action == TermuxAction.ENABLE_EXTERNAL_APPS) {
             if (state.termuxExternalCall == TermuxExternalCallState.DISABLED &&
                 !state.checkingTermux && state.activeProxyAction == null && settingsRepo.deploymentId.isEmpty()
@@ -796,15 +816,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val opened = TermuxBridge.copyAndOpenTermux(ctx, action, settings)
                 showMessage(if (opened) "命令已复制。请在 Termux 粘贴并回车执行。" else "命令已复制。请手动打开 Termux。")
             }
-            return
+            return TermuxActionHandoff.FINISHED
         }
-        if (state.activeProxyAction != null || state.tavernLaunchBusy || state.checkingTermux || dependencyJob?.isActive == true ||
-            settingsRepo.deploymentId.isNotEmpty()
-        ) return
+        if (fromOverlay && state.showVpnReminder) return TermuxActionHandoff.VPN_CONFIRMATION
+        if (state.activeProxyAction != null || state.tavernLaunchBusy || state.checkingTermux ||
+            dependencyJob?.isActive == true || settingsRepo.deploymentId.isNotEmpty() ||
+            ((deploy || fromOverlay) && state.dependencySetup != null)
+        ) {
+            if (fromOverlay) showMessage("Termux 正在执行其他操作，请在操作结束后重试。")
+            return TermuxActionHandoff.FINISHED
+        }
+        if (fromOverlay) {
+            if (!env.termuxInstalled) return TermuxActionHandoff.NEEDS_INSTALL
+            if (!env.termuxRunCommandGranted) return TermuxActionHandoff.NEEDS_PERMISSION
+            when (state.termuxExternalCall) {
+                TermuxExternalCallState.UNKNOWN -> {
+                    checkTermuxExternalCall()
+                    return TermuxActionHandoff.WAITING
+                }
+                TermuxExternalCallState.DISABLED -> {
+                    showMessage("Termux 尚未开启外部调用，请在反代页按提示配置后重试。")
+                    return TermuxActionHandoff.FINISHED
+                }
+                TermuxExternalCallState.UNCONFIRMED -> {
+                    showMessage("未收到 Termux 检测结果，请在反代页重新检测后重试。")
+                    return TermuxActionHandoff.FINISHED
+                }
+                TermuxExternalCallState.READY -> Unit
+            }
+        }
         val tracked = deploy || action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE
         if (!tracked && (!env.termuxInstalled || !env.termuxRunCommandGranted)) {
             showMessage("请先安装并授权 Termux。")
-            return
+            return TermuxActionHandoff.FINISHED
         }
         if (deploy) _uiState.update { it.copy(deployMessage = "") }
         val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
@@ -812,7 +856,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
         if ((deploy || action == TermuxAction.INSTALL_ONLY) && !skipVpnCheck && !vpn) {
             _uiState.update { it.copy(showVpnReminder = true, pendingDeployAction = action) }
-            return
+            return TermuxActionHandoff.VPN_CONFIRMATION
         }
         if (tracked) {
             val id = java.util.UUID.randomUUID().toString()
@@ -909,7 +953,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            return
+            return TermuxActionHandoff.COMMAND
         }
         if (action == TermuxAction.UPDATE_AND_REBUILD || action == TermuxAction.INSTALL_ONLY) LogCollector.clear()
         if (TermuxBridge.runInTermux(ctx, action, settings) == TermuxDispatchResult.SentToTermux) {
@@ -917,6 +961,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             copyActionCommand(action)
         }
+        return TermuxActionHandoff.FINISHED
     }
 
     private fun proxyOperationCurrent(settings: ProxySettings, generation: Long): Boolean =
