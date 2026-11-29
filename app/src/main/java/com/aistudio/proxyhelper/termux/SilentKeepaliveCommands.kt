@@ -21,7 +21,7 @@ internal object SilentKeepaliveCommands {
             umask 077
             runtime_dir="${'$'}HOME/.asph-runtime"
             [ ! -L "${'$'}runtime_dir" ]
-            if ! grep -qx '# asph-runtime sox' $SCRIPT 2>/dev/null; then
+            if ! grep -qx '# asph-runtime sox-pcm16' $SCRIPT 2>/dev/null; then
                 mkdir -p "${'$'}runtime_dir"
                 chmod 700 "${'$'}runtime_dir"
                 tmp=${'$'}(mktemp "${'$'}runtime_dir/.runtime.XXXXXX")
@@ -61,7 +61,7 @@ internal object SilentKeepaliveCommands {
     }.getOrNull()
 
     private val runtimeScript = """
-        # asph-runtime sox
+        # asph-runtime sox-pcm16
         import contextlib
         import errno
         import fcntl
@@ -160,21 +160,18 @@ internal object SilentKeepaliveCommands {
         def effective_profile():
             return next((path for path in profiles if path.is_file() and os.access(path, os.R_OK)), profiles[-1])
 
-        def edit_hook(path, add):
+        def edit_hook(path):
             snapshot = file_snapshot(path)
             contents = snapshot[3]
             if hook in contents and contents.count(hook_begin) == contents.count(hook_end) == 1:
-                new_contents = contents if add else contents.replace(hook, b"", 1)
-            elif hook_begin in contents or hook_end in contents:
-                raise OSError("Managed Bash block has been modified")
-            else:
-                new_contents = hook + contents if add else contents
-            if new_contents == contents:
                 return
+            if hook_begin in contents or hook_end in contents:
+                raise OSError("Managed Bash block has been modified")
             if snapshot[0] is not None and not os.access(path, os.W_OK):
                 raise OSError("Startup file is read-only")
-            if add and subprocess.run([bash, "--noprofile", "--norc", "-n"], input=new_contents,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode:
+            new_contents = hook + contents
+            if subprocess.run([bash, "--noprofile", "--norc", "-n"], input=new_contents,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode:
                 raise OSError("Bash startup file failed syntax check")
             atomic_write(path, new_contents, snapshot[2], snapshot)
 
@@ -198,7 +195,7 @@ internal object SilentKeepaliveCommands {
                 return
             for path in (effective_profile(), startup_files[-1]):
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    edit_hook(path, True)
+                    edit_hook(path)
 
 
         def request_wake(enabled):
@@ -216,28 +213,27 @@ internal object SilentKeepaliveCommands {
                 return False
 
         def valid_audio(path):
-            # SoX may write WAVE_FORMAT_EXTENSIBLE on Python versions whose wave module
-            # cannot open it. Validate the PCM header and the complete data chunk.
             try:
                 with path.open("rb") as wav:
                     header = wav.read(12)
                     if len(header) != 12 or header[:4] != b"RIFF" or header[8:] != b"WAVE":
                         return False
-                    file_size = path.stat().st_size
-                    bytes_per_frame = 0
-                    while wav.tell() + 8 <= file_size:
+                    riff_end = 8 + struct.unpack_from("<I", header, 4)[0]
+                    if not 12 <= riff_end <= os.fstat(wav.fileno()).st_size:
+                        return False
+                    format_matches = False
+                    while wav.tell() + 8 <= riff_end:
                         tag, size = struct.unpack("<4sI", wav.read(8))
-                        end = wav.tell() + size
-                        if end > file_size:
+                        end = wav.tell() + size + (size & 1)
+                        if end > riff_end:
                             return False
                         if tag == b"fmt " and size >= 16:
-                            encoding, channels, rate, _, alignment, _ = struct.unpack("<HHIIHH", wav.read(16))
-                            if encoding in (1, 65534) and channels == 1 and rate == 8000:
-                                bytes_per_frame = alignment
+                            encoding, channels, rate, _, alignment, bits = struct.unpack("<HHIIHH", wav.read(16))
+                            format_matches = (encoding, channels, rate, alignment, bits) == (1, 1, 8000, 2, 16)
                         if tag == b"data":
-                            return bytes_per_frame > 0 and size == 2400000 * bytes_per_frame
-                        wav.seek(end + (size & 1))
-            except OSError:
+                            return format_matches and size == 4800000
+                        wav.seek(end)
+            except (OSError, struct.error):
                 pass
             return False
 
@@ -253,7 +249,7 @@ internal object SilentKeepaliveCommands {
             tmp = Path(name)
             try:
                 result = subprocess.run(
-                    [prefix / "bin/sox", "-n", "-r", "8000", "-c", "1", tmp,
+                    [prefix / "bin/sox", "-n", "-r", "8000", "-c", "1", "-b", "16", "-e", "signed-integer", tmp,
                      "synth", "300", "whitenoise", "vol", "0.0005"],
                     stdin=subprocess.DEVNULL, stdout=sys.stderr
                 )

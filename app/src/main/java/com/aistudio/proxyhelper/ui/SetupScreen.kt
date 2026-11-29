@@ -158,6 +158,10 @@ fun SetupScreen(
                 action = uiState.runtimeAction,
                 feedback = uiState.runtimeFeedback,
                 outputId = uiState.operations.firstOrNull { it.id == uiState.runtimeOutputId && it.failed }?.id,
+                installFailure = uiState.runtimeInstallFailure,
+                installOutputId = uiState.operations.firstOrNull {
+                    it.id == uiState.runtimeInstallFailure?.outputId && it.failed
+                }?.id,
                 onViewOutput = { selectedOutputId = it },
                 onAction = onRuntimeAction,
                 onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
@@ -1337,6 +1341,8 @@ private fun RuntimeRecommendationsCard(
     action: RuntimeAction?,
     feedback: String?,
     outputId: String?,
+    installFailure: RuntimeInstallFailure?,
+    installOutputId: String?,
     onViewOutput: (String) -> Unit,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
@@ -1395,20 +1401,27 @@ private fun RuntimeRecommendationsCard(
                 else -> null
             }
             if (progress != null) Text(progress, style = typography.bodySmall)
+            if (report?.silentEnabled == true && (report.install == RuntimeInstall.FAILED || installFailure != null)) {
+                if (report.install == RuntimeInstall.FAILED && installOutputId == null) {
+                    Text("静音播放器安装失败，请点击「重试安装」。", style = typography.bodySmall)
+                } else if (report.install == RuntimeInstall.FAILED || installFailure?.commandFailed == true) {
+                    Text(RUNTIME_INSTALL_FAILED, style = typography.bodySmall)
+                }
+                installFailure?.detail?.let { Text(it, style = typography.bodySmall) }
+                if (installOutputId != null) {
+                    TextButton(onClick = { onViewOutput(installOutputId) }) { Text("查看本次输出") }
+                }
+            }
             when (report?.install) {
                 RuntimeInstall.PENDING -> if (report?.silentEnabled == true) {
                     OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = !checking) {
                         Text("安装静音播放器")
                     }
                 }
-                RuntimeInstall.FAILED -> {
-                    if (feedback == null && report?.silentEnabled == true) {
-                        Text("静音播放器安装失败，请查看本次输出。", style = typography.bodySmall)
+                RuntimeInstall.FAILED -> if (report?.silentEnabled == true) {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.RETRY_INSTALL) }, enabled = !checking) {
+                        Text("重试安装")
                     }
-                    OutlinedButton(
-                        onClick = { onAction(RuntimeAction.RETRY_INSTALL) },
-                        enabled = !checking && report?.silentEnabled == true
-                    ) { Text("重试安装") }
                 }
                 else -> Unit
             }

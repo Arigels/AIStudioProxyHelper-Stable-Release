@@ -88,6 +88,14 @@ data class DependencySetup(
     }
 }
 
+internal const val RUNTIME_INSTALL_FAILED = "静音播放器安装失败。"
+
+data class RuntimeInstallFailure(
+    val outputId: String,
+    val detail: String?,
+    val commandFailed: Boolean
+)
+
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
     val environment: EnvironmentStatus = EnvironmentStatus(),
@@ -134,6 +142,7 @@ data class MainUiState(
     val runtimeAction: RuntimeAction? = null,
     val runtimeOutputId: String? = null,
     val runtimeFeedback: String? = null,
+    val runtimeInstallFailure: RuntimeInstallFailure? = null,
     val publicNetworkAlert: PublicNetworkRisk? = null,
     val showSecurityKeyDialog: Boolean = false,
     val savingSecurityKeys: Boolean = false,
@@ -179,7 +188,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val RUNTIME_PERMISSION_FAILED = "现象：未能操作后台运行选项。\n原因：Termux 授权或外部调用不可用。\n下一步：返回「反代」页检查 Termux 授权后重试。"
         private const val RUNTIME_UNCONFIRMED = "现象：暂时无法确认执行结果。\n原因：Termux 未返回可核实的状态。\n下一步：打开 Termux 检查是否正常运行，再返回「反代」页查看。"
         private const val RUNTIME_COMMAND_FAILED = "现象：Termux 未能完成操作。\n原因：后台命令执行失败。\n下一步：打开 Termux 检查环境，返回后重试。"
-        private const val RUNTIME_INSTALL_FAILED = "静音播放器安装失败，请查看本次输出。"
         private const val TAVERN_CHECKING_AND_DISPATCHING = "正在检查 Termux 并启动酒馆…"
         private const val TAVERN_DISPATCHED = "已发送酒馆启动指令，正在等待结果。"
         private const val TAVERN_ALREADY_RUNNING = "酒馆启动任务正在运行，请在酒馆页面确认是否可用。"
@@ -583,7 +591,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         requestRuntimeReport(action)
     }
 
-    private fun requestRuntimeReport(action: RuntimeAction, installFeedback: String? = null) {
+    private fun requestRuntimeReport(action: RuntimeAction, afterInstall: Boolean = false) {
         val outputId = when (action) {
             RuntimeAction.INITIALIZE -> beginOperation("设置后台运行")
             RuntimeAction.SILENT_ON -> beginOperation("开启静音保活")
@@ -591,8 +599,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> null
         }
         _uiState.update {
-            it.copy(runtimeAction = action, runtimeFeedback = null,
-                runtimeOutputId = outputId ?: it.runtimeOutputId)
+            it.copy(
+                runtimeAction = action,
+                runtimeFeedback = if (afterInstall) it.runtimeFeedback else null,
+                runtimeOutputId = outputId ?: it.runtimeOutputId
+            )
         }
         runtimeJob = viewModelScope.launch {
             val result = TermuxBridge.runRuntimeCommand(
@@ -600,7 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             val report = result.report
             val failure = runtimeFailureMessage(result)
-            val feedback = installFeedback ?: failure ?: when {
+            val feedback = failure ?: when {
                 report?.wakeRequestSucceeded == true && report.wakeEnabled == true -> "已请求开启唤醒锁。"
                 report?.wakeRequestSucceeded == true && report.wakeEnabled == false -> "已请求释放唤醒锁。"
                 else -> null
@@ -616,10 +627,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 finishOperation(outputId, summary, failed = failure != null, exitCode = result.exitCode)
             }
             _uiState.update {
-                it.copy(runtimeReport = report ?: it.runtimeReport?.copy(playback = RuntimePlayback.UNKNOWN),
-                    runtimeFeedback = feedback, runtimeAction = null)
+                it.copy(
+                    runtimeReport = report ?: it.runtimeReport?.copy(playback = RuntimePlayback.UNKNOWN),
+                    runtimeFeedback = if (afterInstall) it.runtimeFeedback ?: feedback else feedback,
+                    runtimeAction = null
+                )
             }
-            if (failure == null && installFeedback == null && report?.silentEnabled == true &&
+            if (!afterInstall && failure == null && report?.silentEnabled == true &&
                 report.install == RuntimeInstall.PENDING &&
                 (action == RuntimeAction.INITIALIZE || action == RuntimeAction.SILENT_ON || action == RuntimeAction.STATUS)
             ) {
@@ -635,7 +649,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 runtimeReport = state.runtimeReport?.copy(install = RuntimeInstall.RUNNING),
                 runtimeFeedback = null,
-                runtimeOutputId = outputId
+                runtimeOutputId = null,
+                runtimeInstallFailure = null
             )
         }
         runtimeInstallJob = viewModelScope.launch {
@@ -651,20 +666,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "playback" -> "启动 play-audio"
                 else -> null
             }
-            val feedback = when {
-                result.commandFailed && phase != null -> "$RUNTIME_INSTALL_FAILED\n失败阶段：$phase"
-                result.commandFailed -> RUNTIME_INSTALL_FAILED
-                else -> failure
+            val detail = if (result.commandFailed) phase?.let { "失败阶段：$it" } else failure
+            val summary = when {
+                failure == null -> "静音播放器准备完成。"
+                !result.commandFailed -> failure
+                detail == null -> RUNTIME_INSTALL_FAILED
+                else -> "$RUNTIME_INSTALL_FAILED\n$detail"
             }
-            finishOperation(outputId, feedback ?: "静音播放器准备完成。",
-                failed = feedback != null, exitCode = result.exitCode)
+            finishOperation(outputId, summary, failed = failure != null, exitCode = result.exitCode)
+            if (failure != null) {
+                _uiState.update {
+                    it.copy(runtimeInstallFailure = RuntimeInstallFailure(outputId, detail, result.commandFailed))
+                }
+            }
             // 关闭等操作可能在安装期间完成，以最新报告回写当前状态。
             while (true) {
                 val pending = runtimeJob
                 if (pending?.isActive != true) break
                 pending.join()
             }
-            requestRuntimeReport(RuntimeAction.STATUS, feedback)
+            requestRuntimeReport(RuntimeAction.STATUS, afterInstall = true)
         }
     }
 
