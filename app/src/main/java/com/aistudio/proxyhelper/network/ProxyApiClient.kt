@@ -4,6 +4,7 @@ import com.aistudio.proxyhelper.data.AccountSummary
 import com.aistudio.proxyhelper.data.ApiKeySummary
 import com.aistudio.proxyhelper.data.ImportResult
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
+import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
@@ -17,6 +18,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.Proxy
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeParseException
@@ -25,13 +28,18 @@ import java.util.concurrent.TimeUnit
 class ProxyApiClient {
 
     private val probeClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .callTimeout(5, TimeUnit.SECONDS)
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(4000, TimeUnit.MILLISECONDS)
         .writeTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
-    /** 只打 /health 的轻量探测：1.5 秒内不回就当没起，明细交给 fetchServiceStatus。 */
-    private val quickClient = OkHttpClient.Builder()
+    private val quickClient = probeClient.newBuilder()
+        .retryOnConnectionFailure(false)
+        .callTimeout(2, TimeUnit.SECONDS)
         .connectTimeout(1500, TimeUnit.MILLISECONDS)
         .readTimeout(1500, TimeUnit.MILLISECONDS)
         .build()
@@ -57,38 +65,61 @@ class ProxyApiClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun probeHealth(settings: ProxySettings): Boolean = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url("${settings.localBaseUrl}/health").get().build()
-        runCatching {
-            quickClient.newCall(req).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+    suspend fun probeHealth(settings: ProxySettings): Boolean =
+        probeProxyHealth(settings) == ProxyHealthState.ONLINE
+
+    suspend fun probeProxyHealth(settings: ProxySettings): ProxyHealthState = withContext(Dispatchers.IO) {
+        val base = settings.localBaseUrl
+        fun fetchJson(path: String, limit: Long): JSONObject? {
+            val request = Request.Builder().url("$base$path").build()
+            return quickClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val body = response.peekBody(limit + 1)
+                if (body.contentLength() > limit) return@use null
+                runCatching { JSONObject(body.string()) }.getOrNull()
+            }
+        }
+
+        val health = try {
+            fetchJson("/health", 1024)
+        } catch (error: ConnectException) {
+            val refused = generateSequence<Throwable>(error) { it.cause }.any {
+                it is android.system.ErrnoException && it.errno == android.system.OsConstants.ECONNREFUSED ||
+                    it.message?.contains("ECONNREFUSED") == true ||
+                    it.message?.contains("Connection refused", ignoreCase = true) == true
+            }
+            return@withContext if (refused) ProxyHealthState.CONFIRMED_OFFLINE else ProxyHealthState.UNKNOWN
+        } catch (_: java.net.ProtocolException) {
+            return@withContext ProxyHealthState.PORT_CONFLICT
+        } catch (_: java.io.IOException) {
+            return@withContext ProxyHealthState.UNKNOWN
+        }
+        if (health?.optString("status") != "ok") return@withContext ProxyHealthState.PORT_CONFLICT
+
+        val schema = try {
+            fetchJson("/openapi.json", 256 * 1024)
+        } catch (_: java.io.IOException) {
+            return@withContext ProxyHealthState.UNKNOWN
+        }
+        val paths = schema?.optJSONObject("paths")
+        if (schema?.optJSONObject("info")?.optString("title") == "AI Studio API" &&
+            paths?.has("/health") == true && paths.has("/rotation")
+        ) ProxyHealthState.ONLINE else ProxyHealthState.PORT_CONFLICT
     }
 
     suspend fun fetchServiceStatus(settings: ProxySettings): ServiceStatus =
         withContext(Dispatchers.IO) {
             val base = settings.localBaseUrl
             val now = System.currentTimeMillis()
-
-            // 1. Check /health (public)
-            val healthOk = try {
-                val req = Request.Builder().url("$base/health").get().build()
-                probeClient.newCall(req).execute().use { resp ->
-                    resp.isSuccessful
-                }
-            } catch (e: Exception) {
+            val health = probeProxyHealth(settings)
+            if (health != ProxyHealthState.ONLINE) {
                 return@withContext ServiceStatus(
-                    online = false,
-                    checking = false,
-                    lastError = "服务未启动或端口 ${settings.port} 未监听",
-                    lastCheckedAt = now
-                )
-            }
-
-            if (!healthOk) {
-                return@withContext ServiceStatus(
-                    online = false,
-                    checking = false,
-                    lastError = "健康检查返回异常状态",
+                    health = health,
+                    lastError = when (health) {
+                        ProxyHealthState.PORT_CONFLICT -> "端口响应异常，请检查是否被其他服务占用。"
+                        ProxyHealthState.CONFIRMED_OFFLINE -> "端口 ${settings.port} 未监听"
+                        else -> "反代状态待确认，请查看本次输出。"
+                    },
                     lastCheckedAt = now
                 )
             }
@@ -354,6 +385,7 @@ class ProxyApiClient {
 
             ServiceStatus(
                 online = true,
+                health = ProxyHealthState.ONLINE,
                 checking = false,
                 signerReady = signerReady,
                 signerRunning = signerRunning,

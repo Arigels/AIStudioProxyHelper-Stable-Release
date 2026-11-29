@@ -12,6 +12,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 极简本地日志收集器：只监听 127.0.0.1，供 Termux 里的命令用 curl 回传输出。
@@ -29,6 +31,43 @@ object LogCollector {
     private var thread: Thread? = null
     private val lines = Collections.synchronizedList(ArrayList<String>())
     private val termuxLines = ArrayDeque<String>()
+    private val operations = linkedMapOf<String, OperationOutput>()
+    private val _operationOutputs = MutableStateFlow<Map<String, OperationOutput>>(emptyMap())
+    val operationOutputs = _operationOutputs.asStateFlow()
+    private val diagnostics = mapOf(
+        "permission" to "Termux 报告权限不足。",
+        "port" to "Termux 报告端口已占用。",
+        "target" to "无法确认当前监听进程，请检查后重试。",
+        "missing" to "Termux 报告文件或命令不存在。",
+        "network" to "Termux 报告网络连接失败。",
+        "start" to "Termux 已进入反代启动步骤。",
+        "error" to "Termux 报告执行错误，请在原会话查看详情。"
+    )
+
+    data class OperationOutput(val exitCode: Int? = null, val lines: List<String> = emptyList())
+
+    fun beginOperation(id: String) = synchronized(operations) {
+        operations[id] = OperationOutput()
+        while (operations.size > 12) operations.remove(operations.keys.first())
+        _operationOutputs.value = operations.toMap()
+    }
+
+    fun operationOutput(id: String): OperationOutput? = synchronized(operations) { operations[id] }
+
+    private fun recordOperation(id: String, field: String, value: String) {
+        synchronized(operations) {
+            val output = operations[id] ?: return
+            operations[id] = when (field) {
+                "exit" -> output.copy(exitCode = output.exitCode ?: value.toIntOrNull()?.takeIf { it in 0..255 })
+                "line" -> {
+                    val line = diagnostics[value] ?: return
+                    output.copy(lines = (output.lines + line).distinct().takeLast(12))
+                }
+                else -> return
+            }
+            _operationOutputs.value = operations.toMap()
+        }
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var probeReport: Pair<String, String>? = null
@@ -102,6 +141,7 @@ object LogCollector {
                 val headerLines = headerText.split("\r\n", "\n")
                 val requestLine = headerLines.firstOrNull()?.takeIf { it.isNotBlank() } ?: return
 
+                val path = requestLine.substringAfter(' ').substringBefore(' ')
                 var contentLength = 0
                 for (i in 1 until headerLines.size) {
                     val lower = headerLines[i].lowercase()
@@ -111,7 +151,8 @@ object LogCollector {
                     }
                 }
 
-                val isPost = requestLine.startsWith("POST")
+                val isPost = requestLine.startsWith("POST ")
+                if (path.startsWith("/operation/") && contentLength > 32) return
                 val body = if (isPost && contentLength > 0) {
                     val buf = ByteArray(contentLength)
                     var read = 0
@@ -123,9 +164,12 @@ object LogCollector {
                     String(buf, 0, read, Charsets.UTF_8)
                 } else ""
 
-                val path = requestLine.substringAfter(' ').substringBefore(' ')
                 when {
                     isPost && path.startsWith("/probe/") -> probeReport = path.removePrefix("/probe/") to body
+                    isPost && path.startsWith("/operation/") -> {
+                        val key = path.removePrefix("/operation/")
+                        recordOperation(key.substringBefore('/'), key.substringAfter('/'), body.trim())
+                    }
                     isPost && path.startsWith("/deploy/") -> {
                         val id = path.removePrefix("/deploy/")
                         mainHandler.post { repository.recordDeploymentSignal(id, body.trim()) }

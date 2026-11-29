@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -22,7 +23,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import com.aistudio.proxyhelper.data.EnvironmentStatus
 
 /**
  * 首次打开 App 时弹出的风险提示、免责声明与开源免费声明。
@@ -129,10 +129,12 @@ fun DisclaimerDialog(
 fun PermissionWizardDialog(
     onDismiss: () -> Unit,
     onOpenOverlay: () -> Unit,
-    environment: EnvironmentStatus,
+    uiState: MainUiState,
+    onConfigureTermux: () -> Unit,
     onRequestPermission: () -> Unit,
     onOpenTermux: () -> Unit
 ) {
+    val environment = uiState.environment
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -173,10 +175,15 @@ fun PermissionWizardDialog(
                 WizardStep(
                     number = "②",
                     title = "授权 Termux 并启用外部调用",
-                    desc = "允许反代助手向 Termux 发送部署和管理命令。",
-                    actionLabel = if (environment.termuxRunCommandGranted) "已授权" else "授权 Termux",
-                    onAction = onRequestPermission
-                )
+                    desc = "允许反代助手向 Termux 发送部署和管理命令。"
+                ) {
+                    TermuxPermissionFeedback(
+                        uiState = uiState,
+                        requestLabel = "授权 Termux",
+                        onRequest = onRequestPermission,
+                        onConfigure = onConfigureTermux
+                    )
+                }
                 WizardStep(
                     number = "③",
                     title = "Termux",
@@ -202,8 +209,9 @@ private fun WizardStep(
     number: String,
     title: String,
     desc: String,
-    actionLabel: String,
-    onAction: () -> Unit
+    actionLabel: String? = null,
+    onAction: () -> Unit = {},
+    feedback: @Composable () -> Unit = {}
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -238,9 +246,42 @@ private fun WizardStep(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            TextButton(onClick = onAction) {
-                Text(actionLabel)
+            if (actionLabel != null) TextButton(onClick = onAction) { Text(actionLabel) }
+            feedback()
+        }
+    }
+}
+
+@Composable
+internal fun TermuxPermissionFeedback(
+    uiState: MainUiState,
+    requestLabel: String,
+    onRequest: () -> Unit,
+    onConfigure: () -> Unit
+) {
+    val environment = uiState.environment
+    if (!uiState.environmentLoaded) return
+    when {
+        uiState.applyingTermuxPermission -> Text("正在申请 Termux 调用权限…")
+        !environment.termuxInstalled -> Unit
+        !environment.termuxRunCommandGranted -> {
+            Text("未授予 Termux 调用权限，可再次申请。")
+            OutlinedButton(onClick = onRequest) { Text(requestLabel) }
+        }
+        uiState.checkingTermux || uiState.termuxExternalCall == TermuxExternalCallState.UNKNOWN ->
+            Text("正在检测 Termux 外部调用…")
+        uiState.termuxExternalCall == TermuxExternalCallState.DISABLED -> {
+            Text("Termux 尚未开启外部调用。")
+            OutlinedButton(onClick = onConfigure, enabled = !uiState.deploying && uiState.activeProxyAction == null) {
+                Text("复制配置命令并打开 Termux")
             }
         }
+        uiState.termuxExternalCall == TermuxExternalCallState.UNCONFIRMED -> {
+            Text("未收到 Termux 检测结果，请重新检测。")
+            OutlinedButton(onClick = onRequest, enabled = !uiState.deploying && uiState.activeProxyAction == null) {
+                Text("重新检测")
+            }
+        }
+        else -> Text("Termux 外部调用已就绪。")
     }
 }

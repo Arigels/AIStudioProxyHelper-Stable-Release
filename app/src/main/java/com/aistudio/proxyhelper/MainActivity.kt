@@ -249,32 +249,39 @@ private fun AIStudioProxyApp(
     val termuxPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        if (viewModel.refreshEnvironment().termuxRunCommandGranted) {
-            viewModel.checkTermuxExternalCall()
-        } else {
-            Toast.makeText(context, "Termux 调用权限未授予，可再次申请。", Toast.LENGTH_LONG).show()
-        }
+        viewModel.checkTermuxExternalCall()
+        viewModel.setTermuxPermissionRequest(false)
     }
 
-    val requestTermuxPermission: () -> Unit = {
+    val requestTermuxPermission: () -> Unit = request@{
+        if (uiState.applyingTermuxPermission || uiState.checkingTermux) return@request
         val environment = viewModel.refreshEnvironment()
         when {
             !environment.termuxInstalled ->
                 Toast.makeText(context, "请先下载并安装 Termux。", Toast.LENGTH_LONG).show()
             environment.termuxRunCommandGranted -> viewModel.checkTermuxExternalCall()
-            !permissionPrefs.getBoolean("termux_permission_requested", false) ||
-                activity.shouldShowRequestPermissionRationale(TermuxBridge.PERMISSION_RUN_COMMAND) -> {
-                runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
-                    .onSuccess { permissionPrefs.edit().putBoolean("termux_permission_requested", true).apply() }
-                    .onFailure { viewModel.showMessage(permissionHint) }
-            }
             else -> {
-                awaitingTermuxPermissionSettings = true
-                if (!com.aistudio.proxyhelper.data.BrandGuide.openPermissionEditor(context)) {
-                    EnvironmentChecker.openAppDetails(context)
+                viewModel.setTermuxPermissionRequest(true)
+                if (!permissionPrefs.getBoolean("termux_permission_requested", false) ||
+                    activity.shouldShowRequestPermissionRationale(TermuxBridge.PERMISSION_RUN_COMMAND)
+                ) {
+                    runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
+                        .onSuccess { permissionPrefs.edit().putBoolean("termux_permission_requested", true).apply() }
+                        .onFailure {
+                            viewModel.setTermuxPermissionRequest(false)
+                            viewModel.showMessage(permissionHint)
+                        }
+                } else {
+                    awaitingTermuxPermissionSettings = true
+                    if (!com.aistudio.proxyhelper.data.BrandGuide.openPermissionEditor(context)) {
+                        EnvironmentChecker.openAppDetails(context)
+                    }
                 }
             }
         }
+    }
+    val configureTermux: () -> Unit = {
+        viewModel.executeTermuxAction(TermuxAction.ENABLE_EXTERNAL_APPS)
     }
     val openOrDownloadTermux: () -> Unit = {
         if (uiState.environment.termuxInstalled) TermuxBridge.openTermux(context)
@@ -318,10 +325,10 @@ private fun AIStudioProxyApp(
                         OverlayService.start(context)
                     }
                 }
-                val environment = viewModel.refreshEnvironment()
+                viewModel.checkTermuxExternalCall()
                 if (awaitingTermuxPermissionSettings) {
                     awaitingTermuxPermissionSettings = false
-                    if (environment.termuxRunCommandGranted) viewModel.checkTermuxExternalCall()
+                    viewModel.setTermuxPermissionRequest(false)
                 }
                 viewModel.refreshServiceStatus(silent = true)
             }
@@ -336,22 +343,6 @@ private fun AIStudioProxyApp(
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.consumeMessage()
-    }
-
-    if (uiState.showTermuxConfiguration) {
-        AlertDialog(
-            onDismissRequest = viewModel::dismissTermuxConfiguration,
-            title = { Text("Termux 外部调用") },
-            text = { Text("Termux 尚未开启外部调用。请复制配置命令，在 Termux 粘贴并回车执行，再返回反代助手。") },
-            confirmButton = {
-                TextButton(onClick = { viewModel.executeTermuxAction(TermuxAction.ENABLE_EXTERNAL_APPS) }) {
-                    Text("复制配置命令并打开 Termux")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = viewModel::dismissTermuxConfiguration) { Text("关闭") }
-            }
-        )
     }
 
     if (uiState.showVpnReminder) {
@@ -574,11 +565,7 @@ private fun AIStudioProxyApp(
                         onConfirmClient = viewModel::confirmClientConnection,
                         onRuntimeAction = viewModel::performRuntimeAction,
                         onRequestTermuxPermission = requestTermuxPermission,
-                        onRevokeTermuxPermission = {
-                            viewModel.prepareTermuxPermissionRevocation()
-                            Toast.makeText(context, "在系统应用权限中撤销 Termux 调用权限。", Toast.LENGTH_LONG).show()
-                            EnvironmentChecker.openAppDetails(context)
-                        },
+                        onConfigureTermux = configureTermux,
                         onOpenTermux = openOrDownloadTermux,
                         onEndDeploy = viewModel::confirmDeployEnded,
                         onDependencyCommand = viewModel::runDependencyCommand,
@@ -598,9 +585,6 @@ private fun AIStudioProxyApp(
                         onAiAssist = {
                             selectedTab = MainActivity.TAB_USAGE
                             viewModel.showMessage("已切到「解疑」页，向下滑到底部即可使用 AI 助手")
-                        },
-                        onRestartService = {
-                            viewModel.executeTermuxAction(TermuxAction.START_SERVICE)
                         },
                         onSaveTavernCommand = viewModel::saveTavernCommand,
                         onClearTavernCommand = viewModel::clearTavernCommand,
@@ -686,7 +670,8 @@ private fun AIStudioProxyApp(
                     viewModel.showMessage("打不开悬浮窗授权页，请在系统设置里手动找「显示在其他应用上层」")
                 }
             },
-            environment = uiState.environment,
+            uiState = uiState,
+            onConfigureTermux = configureTermux,
             onRequestPermission = requestTermuxPermission,
             onOpenTermux = openOrDownloadTermux
         )

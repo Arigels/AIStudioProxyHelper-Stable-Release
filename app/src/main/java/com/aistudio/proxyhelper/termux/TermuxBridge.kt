@@ -118,11 +118,27 @@ object TermuxBridge {
             "if (( SECONDS - last >= 3 )); then last=\$SECONDS; " +
             "printf '%s\\n' \"\$line\" | curl --noproxy '*' -s -m 2 --data-binary @- " +
             "http://127.0.0.1:8099/log >/dev/null; fi; done)"
-    private fun captureOutput(command: String, progress: Boolean = false): String {
+    private fun captureOutput(command: String, progress: Boolean = false, operationId: String = ""): String {
         val progressPipe = if (progress) PROGRESS_TEE else ""
-        return "($command) 2>&1 | tee ~/.aistudio_last.log$progressPipe; rc=\${PIPESTATUS[0]}; " +
-            "tail -c 65536 ~/.aistudio_last.log | curl --noproxy '*' -s -m 5 --data-binary @- " +
-            "http://127.0.0.1:8099/log >/dev/null 2>&1; exit \"\$rc\""
+        val operationUrl = "http://127.0.0.1:8099/operation/$operationId"
+        val summaryPipe = if (operationId.isEmpty()) "" else
+            " >(declare -A seen; while IFS= read -r line; do " +
+                "case \"\${line,,}\" in " +
+                "*'[停服] 无法确认'*) key=target ;; " +
+                "*'permission denied'*|*'operation not permitted'*|*'权限不足'*) key=permission ;; " +
+                "*'address already in use'*) key=port ;; " +
+                "*'no such file'*|*'command not found'*) key=missing ;; " +
+                "*'connection refused'*|*'could not resolve'*|*'timed out'*) key=network ;; " +
+                "*'[start]'*) key=start ;; *error*|*failed*|*失败*) key=error ;; *) continue ;; esac; " +
+                "if [ -z \"\${seen[\$key]}\" ]; then seen[\$key]=1; " +
+                "curl --noproxy '*' -s -m 2 --data-binary \"\$key\" '$operationUrl/line' >/dev/null 2>&1; " +
+                "fi; done)"
+        val exitReport = if (operationId.isEmpty()) "" else
+            "curl --noproxy '*' -s -m 3 --data-binary \"\$rc\" '$operationUrl/exit' >/dev/null 2>&1; "
+        val generalLog = " >(tail -c 65536 | { payload=\$(cat); printf '%s\\n' \"\$payload\" | curl --noproxy '*' -s -m 5 --data-binary @- " +
+            "http://127.0.0.1:8099/log >/dev/null 2>&1; })"
+        return "($command) 2>&1 | tee$generalLog$progressPipe$summaryPipe; rc=\${PIPESTATUS[0]}; " +
+            exitReport + "exit \"\$rc\""
     }
 
     private const val ENV_PROBE_BODY =
@@ -140,7 +156,12 @@ object TermuxBridge {
     /**
      * Build the command shared by Termux dispatch and manual copying.
      */
-    fun buildCommand(action: TermuxAction, settings: ProxySettings, restoreRuntime: Boolean = false): String {
+    fun buildCommand(
+        action: TermuxAction,
+        settings: ProxySettings,
+        restoreRuntime: Boolean = false,
+        restart: Boolean = false
+    ): String {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val dirExpr = normalizeDirExpr(settings.installDir)
         val repoUrl = settings.repoUrl.trim()
@@ -217,22 +238,22 @@ object TermuxBridge {
             }
 
             TermuxAction.START_SERVICE -> {
-                val stopBlock = buildStopByPortBlock(port)
-                "[ -d $dirExpr ] || exit 1; $stopBlock; " +
-                    "if [ \"\$_stop_ok\" -eq 1 ]; then sleep 1; fi; " +
+                val stop = if (restart) buildStopByPortBlock(port, dirExpr) + "; " +
+                    "python3 -c " + shellQuote(
+                        "import errno, socket, time\n" +
+                            "for _ in range(20):\n" +
+                            "    with socket.socket() as sock:\n" +
+                            "        sock.settimeout(0.2)\n" +
+                            "        if sock.connect_ex(('127.0.0.1', $port)) == errno.ECONNREFUSED:\n" +
+                            "            raise SystemExit(0)\n" +
+                            "    time.sleep(0.2)\n" +
+                            "raise SystemExit(1)"
+                    ) + " || exit 1; " else ""
+                "[ -d $dirExpr ] || exit 1; $stop" +
                     buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime)
             }
 
-            TermuxAction.STOP_SERVICE -> {
-                val stopBlock = buildStopByPortBlock(port)
-                "$stopBlock; " +
-                    "if [ \"\$_cleanup_failed\" -eq 1 ]; then " +
-                    "curl -s -m 2 -X POST --data-binary '[停服] 执行失败：无法结束反代进程' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "exit 1; " +
-                    "else " +
-                    "curl -s -m 2 -X POST --data-binary '[停服] 停止命令已执行完成' http://127.0.0.1:8099/log >/dev/null 2>&1 || true; " +
-                    "fi"
-            }
+            TermuxAction.STOP_SERVICE -> buildStopByPortBlock(port, dirExpr)
 
             TermuxAction.UPDATE_AND_REBUILD -> {
                 "repo=$dirExpr; [ -d \"\$repo/.git\" ] && " +
@@ -243,75 +264,73 @@ object TermuxBridge {
         }
     }
 
-    /**
-     * 按监听端口精确查找并结束进程；取不到端口 PID 时退回按可执行名精确匹配（pkill -x），
-     * 避免使用会匹配到 bash -lc 自身命令行的 pkill -f / pgrep -f。
-     */
-    private fun buildStopByPortBlock(port: Int): String {
+    private fun buildStopByPortBlock(port: Int, dirExpr: String): String {
         val hexPort = "%04X".format(port)
-        return "_pids=\"\"; " +
-            "if command -v lsof >/dev/null 2>&1; then " +
-            "_pids=\$(lsof -t -nP -iTCP:$port -sTCP:LISTEN 2>/dev/null || true); " +
-            "fi; " +
-            "if [ -z \"\$_pids\" ] && command -v fuser >/dev/null 2>&1; then " +
-            "_pids=\$(fuser -n tcp $port 2>/dev/null || true); " +
-            "fi; " +
-            "if [ -z \"\$_pids\" ] && command -v ss >/dev/null 2>&1; then " +
-            "_pids=\$(ss -ltnp \"sport = :$port\" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 || true); " +
-            "fi; " +
-            "if [ -z \"\$_pids\" ] && [ -r /proc/net/tcp ]; then " +
-            "_inodes=\$(awk 'FNR>1 && \$4==\"0A\" {split(\$2,a,\":\"); if (toupper(a[2])==\"$hexPort\") print \$10}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | tr '\\n' '|' | sed 's/|\$//'); " +
-            "if [ -n \"\$_inodes\" ]; then " +
-            "for _p in /proc/[0-9]*; do " +
-            "_pid=\${_p#/proc/}; " +
-            "if ls -l \"\$_p/fd\" 2>/dev/null | grep -qE \"socket:\\[(\$_inodes)\\]\"; then " +
-            "_pids=\"\$_pids \$_pid\"; " +
-            "fi; " +
-            "done; " +
-            "fi; " +
-            "fi; " +
-            "_clean_pids=\"\"; " +
-            "for _pid in \$_pids; do " +
-            "case \"\$_pid\" in ''|*[!0-9]*) continue ;; esac; " +
-            "if [ \"\$_pid\" != \"\$\$\" ] && [ \"\$_pid\" != \"\$PPID\" ]; then " +
-            "_clean_pids=\"\$_clean_pids \$_pid\"; " +
-            "fi; " +
-            "done; " +
-            "_stop_ok=0; _cleanup_failed=0; " +
-            "if [ -n \"\$_clean_pids\" ]; then " +
-            "for _pid in \$_clean_pids; do " +
-            "if kill -0 \"\$_pid\" 2>/dev/null; then " +
-            "if kill \"\$_pid\" 2>/dev/null; then _stop_ok=1; else _cleanup_failed=1; fi; " +
-            "fi; " +
-            "done; " +
-            "pkill -x 'waa-signer' 2>/dev/null || true; " +
-            "else " +
-            "for _name in uvicorn waa-signer python python3 python3.11 python3.12 python3.13; do " +
-            "if pgrep -x \"\$_name\" >/dev/null 2>&1; then " +
-            "if pkill -x \"\$_name\" 2>/dev/null; then _stop_ok=1; else _cleanup_failed=1; fi; " +
-            "fi; " +
-            "done; " +
-            "fi"
+        return """
+            _stop_unknown() { echo '[停服] 无法确认当前监听进程，请检查后重试。'; exit 78; }
+            _listeners() {
+                if command -v lsof >/dev/null 2>&1; then
+                    lsof -t -nP -iTCP:$port -sTCP:LISTEN 2>/dev/null
+                fi
+                if command -v ss >/dev/null 2>&1; then
+                    ss -H -ltnp 'sport = :$port' 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2
+                fi
+                _inodes=${'$'}(awk 'FNR>1 && ${'$'}4=="0A" {split(${'$'}2,a,":"); if (toupper(a[2])=="$hexPort" && ${'$'}10!="0") print ${'$'}10}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+                if [ -n "${'$'}_inodes" ]; then
+                    for _proc in /proc/[0-9]*; do
+                        for _fd in "${'$'}_proc"/fd/*; do
+                            _link=${'$'}(readlink -- "${'$'}_fd" 2>/dev/null) || continue
+                            for _inode in ${'$'}_inodes; do
+                                if [ "${'$'}_link" = "socket:[${'$'}_inode]" ]; then
+                                    printf '%s\n' "${'$'}{_proc#/proc/}"
+                                    break 2
+                                fi
+                            done
+                        done
+                    done
+                fi
+            }
+            _repo=${'$'}(cd $dirExpr && pwd -P) || _stop_unknown
+            [ -f "${'$'}_repo/main.py" ] && [ -x "${'$'}_repo/.venv/bin/python" ] || _stop_unknown
+            _pid=${'$'}(_listeners | sort -u)
+            case "${'$'}_pid" in ''|*[!0-9]*) _stop_unknown ;; esac
+            _stat=${'$'}(cat "/proc/${'$'}_pid/stat" 2>/dev/null) || _stop_unknown
+            [ "${'$'}(readlink "/proc/${'$'}_pid/cwd" 2>/dev/null)" = "${'$'}_repo" ] || _stop_unknown
+            _exe=${'$'}(readlink -f "/proc/${'$'}_pid/exe" 2>/dev/null) || _stop_unknown
+            _expected_exe=${'$'}(readlink -f "${'$'}_repo/.venv/bin/python" 2>/dev/null) || _stop_unknown
+            [ "${'$'}_exe" = "${'$'}_expected_exe" ] || _stop_unknown
+            mapfile -d '' -t _argv < "/proc/${'$'}_pid/cmdline" || _stop_unknown
+            case "${'$'}{_argv[0]##*/}" in python|python3|python3.[0-9]*) ;; *) _stop_unknown ;; esac
+            [ "${'$'}{#_argv[@]}" -eq 5 ] &&
+                [ "${'$'}{_argv[1]}" = main.py ] && [ "${'$'}{_argv[2]}" = server ] &&
+                [ "${'$'}{_argv[3]}" = --port ] && [ "${'$'}{_argv[4]}" = "$port" ] || _stop_unknown
+            [ "${'$'}(_listeners | sort -u)" = "${'$'}_pid" ] || _stop_unknown
+            _current_stat=${'$'}(cat "/proc/${'$'}_pid/stat" 2>/dev/null) || _stop_unknown
+            _start_time() { local _fields=${'$'}{1##*) }; set -- ${'$'}_fields; printf '%s' "${'$'}{20}"; }
+            [ -n "${'$'}(_start_time "${'$'}_stat")" ] &&
+                [ "${'$'}(_start_time "${'$'}_stat")" = "${'$'}(_start_time "${'$'}_current_stat")" ] || _stop_unknown
+            kill -TERM "${'$'}_pid" || { echo '[停服] 权限不足或进程已退出。'; exit 1; }
+        """.trimIndent()
     }
 
     fun runInTermux(
         context: Context,
         action: TermuxAction,
         settings: ProxySettings,
-        requestId: String = ""
+        requestId: String = "",
+        restart: Boolean = false
     ): TermuxDispatchResult {
-        val command = buildCommand(action, settings, restoreRuntime = true)
+        val command = buildCommand(action, settings, restoreRuntime = true, restart = restart)
 
         val script = when (action) {
             TermuxAction.INSTALL_AND_START -> {
                 val signal = "curl --noproxy '*' -s -m 3 http://127.0.0.1:8099/deploy/$requestId --data-binary"
-                val captured = captureOutput(command, progress = true)
+                val captured = captureOutput(command, progress = true, operationId = requestId)
                 "$signal started >/dev/null; ( $captured ); rc=\$?; " +
                     "$signal \"\$rc\" >/dev/null; exit \"\$rc\""
             }
-            TermuxAction.START_SERVICE -> "( ${captureOutput(command)} ); rc=\$?; " +
-                "if [ \"\$rc\" -ne 0 ]; then curl --noproxy '*' -s -m 3 --data-binary '[启动] 启动失败' " +
-                "http://127.0.0.1:8099/log >/dev/null; fi; exit \"\$rc\""
+            TermuxAction.START_SERVICE, TermuxAction.STOP_SERVICE ->
+                captureOutput(command, operationId = requestId)
             else -> command
         }
 

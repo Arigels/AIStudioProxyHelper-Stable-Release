@@ -32,10 +32,8 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -55,6 +53,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,7 +70,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.ProxySettings
+import com.aistudio.proxyhelper.net.LogCollector
 import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.RuntimeInstall
 import com.aistudio.proxyhelper.data.RuntimePlayback
@@ -90,7 +91,7 @@ fun SetupScreen(
     onConfirmClient: () -> Unit,
     onRuntimeAction: (RuntimeAction) -> Unit,
     onRequestTermuxPermission: () -> Unit,
-    onRevokeTermuxPermission: () -> Unit,
+    onConfigureTermux: () -> Unit,
     onOpenTermux: () -> Unit,
     onEndDeploy: () -> Unit,
     onDependencyCommand: (TermuxDependencyCommand) -> Unit,
@@ -106,7 +107,6 @@ fun SetupScreen(
     onGoToClients: () -> Unit,
     onOpenGuide: () -> Unit,
     onAiAssist: () -> Unit,
-    onRestartService: () -> Unit,
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
     onLaunchTavernAndProxy: () -> Unit,
@@ -118,7 +118,6 @@ fun SetupScreen(
     val env = uiState.environment
     fun triggerAction(action: TermuxAction) {
         when {
-            action == TermuxAction.STOP_SERVICE -> onExecuteAction(action)
             !env.termuxInstalled -> onOpenTermux()
             !env.termuxRunCommandGranted -> onRequestTermuxPermission()
             else -> onExecuteAction(action)
@@ -143,16 +142,14 @@ fun SetupScreen(
             onOpenConsole = onOpenConsole
         )
 
-
-        if (uiState.deploySucceeded && uiState.statusLoaded) {
-            RestartProxyCard(
-                uiState = uiState,
-                onSaveTavernCommand = onSaveTavernCommand,
-                onClearTavernCommand = onClearTavernCommand,
-                onLaunchTavernAndProxy = onLaunchTavernAndProxy,
-                onRestart = onRestartService
-            )
-        }
+        RestartProxyCard(
+            uiState = uiState,
+            onSaveTavernCommand = onSaveTavernCommand,
+            onClearTavernCommand = onClearTavernCommand,
+            onLaunchTavernAndProxy = onLaunchTavernAndProxy,
+            onProxyAction = ::triggerAction
+        )
+        RecentOperationOutput(uiState)
         if (uiState.clientConnectionConfirmed) {
             RuntimeRecommendationsCard(
                 report = uiState.runtimeReport,
@@ -180,14 +177,11 @@ fun SetupScreen(
             onToggle = onToggleOverlay
         )
 
-        // 3. 主操作（首次部署 / 部署中 / 停止 / 更新修复）
         PrimaryActionCard(
             uiState = uiState,
-            onDeploy = { triggerAction(TermuxAction.INSTALL_AND_START) },
-            onStop = { triggerAction(TermuxAction.STOP_SERVICE) },
             onUpdate = { triggerAction(TermuxAction.UPDATE_AND_REBUILD) },
             onRequestTermuxPermission = onRequestTermuxPermission,
-            onRevokeTermuxPermission = onRevokeTermuxPermission,
+            onConfigureTermux = onConfigureTermux,
             onEndDeploy = onEndDeploy,
             onDependencyCommand = onDependencyCommand,
             onContinueDependencySetup = onContinueDependencySetup,
@@ -305,11 +299,9 @@ private fun OverlayToggleCard(
 @Composable
 private fun PrimaryActionCard(
     uiState: MainUiState,
-    onDeploy: () -> Unit,
-    onStop: () -> Unit,
     onUpdate: () -> Unit,
     onRequestTermuxPermission: () -> Unit,
-    onRevokeTermuxPermission: () -> Unit,
+    onConfigureTermux: () -> Unit,
     onEndDeploy: () -> Unit,
     onDependencyCommand: (TermuxDependencyCommand) -> Unit,
     onContinueDependencySetup: () -> Unit,
@@ -379,17 +371,6 @@ private fun PrimaryActionCard(
                         modifier = Modifier.padding(10.dp)
                     )
                 }
-                OutlinedButton(
-                    onClick = onStop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("停止反代服务")
-                }
             } else if (dependencySetup != null && !uiState.deploying) {
                 Text(DependencySetup.INSTRUCTIONS)
                 val canRun = uiState.environment.termuxRunCommandGranted &&
@@ -434,39 +415,13 @@ private fun PrimaryActionCard(
                 ) {
                     Text("更新并重新编译修复")
                 }
-            } else {
-                Button(
-                    enabled = !uiState.checkingTermux && !uiState.deploying,
-                    onClick = onDeploy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.RocketLaunch,
-                        contentDescription = null
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "一键部署反代",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                }
             }
-            if (uiState.environment.termuxInstalled) {
-                val verified = uiState.environment.termuxRunCommandGranted &&
-                    uiState.termuxExternalCall == TermuxExternalCallState.READY
-                OutlinedButton(
-                    onClick = if (verified) onRevokeTermuxPermission else onRequestTermuxPermission,
-                    enabled = !uiState.checkingTermux && (verified || !uiState.deploying),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(if (verified) "取消授权" else "申请 Termux 调用")
-                }
-                if (verified && dependencySetup == null) Text("Termux 外部调用已就绪。")
-            }
+            TermuxPermissionFeedback(
+                uiState = uiState,
+                requestLabel = "申请 Termux 调用",
+                onRequest = onRequestTermuxPermission,
+                onConfigure = onConfigureTermux
+            )
             if (!service.online && dependencySetup == null && (!deployed || uiState.deploying)) {
                 Text(uiState.deployMessage.ifBlank { "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。" })
                 if (uiState.deploying) {
@@ -778,12 +733,66 @@ private fun AdvancedSettingsCard(
 }
 
 @Composable
+private fun RecentOperationOutput(uiState: MainUiState) {
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val outputs by LogCollector.operationOutputs.collectAsState()
+    val latest = uiState.operations.firstOrNull()
+    val failure = uiState.operations.firstOrNull { it.failed }
+    val selected = uiState.operations.firstOrNull { it.id == selectedId }
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("最近操作输出", style = MaterialTheme.typography.titleMedium)
+            if (latest == null) {
+                Text("暂无操作输出")
+            } else {
+                Text(latest.result)
+                TextButton(onClick = { selectedId = latest.id }) {
+                    Text("查看本次输出")
+                }
+                if (failure != null && failure.id != latest.id) {
+                    Text(failure.result)
+                    TextButton(onClick = { selectedId = failure.id }) {
+                        Text("查看本次输出")
+                    }
+                }
+            }
+        }
+    }
+    if (selected != null) {
+        val output = outputs[selected.id]
+        val time = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(selected.time))
+        AlertDialog(
+            onDismissRequest = { selectedId = null },
+            title = { Text(selected.title) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("操作时间 $time")
+                    Text("结果 ${selected.result}")
+                    val exitCode = output?.exitCode
+                    Text(if (exitCode == null) "尚未收到退出码" else "退出码 $exitCode")
+                    Text(output?.lines.orEmpty().joinToString("\n").ifBlank { "暂无本次输出" })
+                }
+            },
+            confirmButton = { TextButton(onClick = { selectedId = null }) { Text("关闭") } }
+        )
+    }
+}
+
+
+@Composable
 private fun RestartProxyCard(
     uiState: MainUiState,
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
     onLaunchTavernAndProxy: () -> Unit,
-    onRestart: () -> Unit
+    onProxyAction: (TermuxAction) -> Unit
 ) {
     val context = LocalContext.current
     val savedCommand = uiState.tavernStartCommand
@@ -792,7 +801,7 @@ private fun RestartProxyCard(
     var showClearConfirm by remember { mutableStateOf(false) }
     var showTooLongError by remember { mutableStateOf(false) }
     val showInputArea = savedCommand.isEmpty() || isEditing
-    val isConfirmedOffline = !uiState.service.online &&
+    val isConfirmedOffline = uiState.deploySucceeded &&
         uiState.proxyHealthState == ProxyHealthState.CONFIRMED_OFFLINE
     val cardColors = if (isConfirmedOffline) {
         CardDefaults.elevatedCardColors(containerColor = Color(0xFFFFF1F2))
@@ -957,10 +966,10 @@ private fun RestartProxyCard(
                 }
             }
 
-            if (savedCommand.isNotEmpty()) {
+            if (savedCommand.isNotEmpty() && uiState.deploySucceeded && uiState.statusLoaded) {
                 Button(
                     onClick = onLaunchTavernAndProxy,
-                    enabled = !isEditing && !uiState.tavernLaunchBusy,
+                    enabled = !isEditing && !uiState.tavernLaunchBusy && uiState.activeProxyAction == null && !uiState.deploying,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
@@ -975,6 +984,42 @@ private fun RestartProxyCard(
                     Text("启动酒馆和反代")
                 }
             }
+
+            val health = uiState.proxyHealthState
+            val action = when {
+                health == ProxyHealthState.ONLINE -> TermuxAction.STOP_SERVICE
+                uiState.deploySucceeded || uiState.hasDeployed -> TermuxAction.START_SERVICE
+                else -> TermuxAction.INSTALL_AND_START
+            }
+            val label = when (uiState.activeProxyAction) {
+                TermuxAction.STOP_SERVICE -> "停止中…"
+                TermuxAction.START_SERVICE, TermuxAction.INSTALL_AND_START -> "启动中…"
+                else -> when (action) {
+                    TermuxAction.STOP_SERVICE -> "停止反代"
+                    TermuxAction.START_SERVICE -> "启动反代"
+                    else -> "一键部署反代"
+                }
+            }
+            val canControl = health == ProxyHealthState.ONLINE || health == ProxyHealthState.CONFIRMED_OFFLINE
+            Button(
+                onClick = { onProxyAction(action) },
+                enabled = canControl && !uiState.deploying && !uiState.checkingTermux &&
+                    uiState.activeProxyAction == null && !uiState.tavernLaunchBusy &&
+                    uiState.dependencySetup == null && !uiState.applyingTermuxPermission &&
+                    (!uiState.environment.termuxRunCommandGranted ||
+                        uiState.termuxExternalCall == TermuxExternalCallState.READY),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(label)
+            }
+            val healthMessage = when {
+                !uiState.statusLoaded -> "正在确认反代状态…"
+                health == ProxyHealthState.PORT_CONFLICT -> "端口响应异常，请检查是否被其他服务占用。"
+                health == ProxyHealthState.UNKNOWN -> "反代状态待确认，请查看本次输出。"
+                else -> null
+            }
+            if (healthMessage != null) Text(healthMessage, style = MaterialTheme.typography.bodySmall)
 
             uiState.tavernStatusText?.let { statusText ->
                 Surface(
@@ -1017,13 +1062,6 @@ private fun RestartProxyCard(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(10.dp)
                     )
-                }
-                Button(
-                    onClick = onRestart,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("重启反代")
                 }
             }
 

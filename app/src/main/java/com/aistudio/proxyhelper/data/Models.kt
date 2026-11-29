@@ -143,6 +143,18 @@ data class ApiKeySummary(
     val createdAt: String? = null
 )
 
+enum class ProxyHealthState {
+    UNKNOWN, ONLINE, CONFIRMED_OFFLINE, PORT_CONFLICT
+}
+
+data class TermuxOperation(
+    val id: String,
+    val title: String,
+    val time: Long,
+    val result: String = "正在等待 Termux 执行。",
+    val failed: Boolean = false
+)
+
 data class ServiceStatus(
     val online: Boolean = false,
     val checking: Boolean = false,
@@ -156,7 +168,8 @@ data class ServiceStatus(
     val apiKeys: List<ApiKeySummary> = emptyList(),
     val models: List<String> = emptyList(),
     val lastError: String? = null,
-    val lastCheckedAt: Long = 0L
+    val lastCheckedAt: Long = 0L,
+    val health: ProxyHealthState = ProxyHealthState.UNKNOWN
 )
 
 data class ImportResult(
@@ -210,11 +223,12 @@ enum class TermuxAction(
         subtitle = "克隆仓库并执行 bash install.sh，完成后不立即启动"
     ),
     START_SERVICE(
-        title = "启动反代服务",
-        subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器"
+        title = "启动反代",
+        subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器",
+        runInBackground = true
     ),
     STOP_SERVICE(
-        title = "停止反代服务",
+        title = "停止反代",
         subtitle = "结束后台运行中的 aistudio-api 进程",
         runInBackground = true
     ),
