@@ -630,7 +630,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     runtimeReport = report ?: it.runtimeReport?.copy(playback = RuntimePlayback.UNKNOWN),
                     runtimeFeedback = if (afterInstall) it.runtimeFeedback ?: feedback else feedback,
-                    runtimeAction = null
+                    runtimeAction = null,
+                    runtimeInstallFailure = if (failure == null && report?.silentEnabled == true &&
+                        report.install == RuntimeInstall.NONE && report.playback == RuntimePlayback.ON
+                    ) {
+                        null
+                    } else {
+                        it.runtimeInstallFailure
+                    }
                 )
             }
             if (!afterInstall && failure == null && report?.silentEnabled == true &&
