@@ -340,12 +340,22 @@ object TermuxBridge {
         context: Context,
         settings: ProxySettings,
         requestId: String,
-        restart: Boolean = false
+        restart: Boolean = false,
+        keepFailureWindow: Boolean = false
     ): TermuxDispatchHandle {
         val command = buildCommand(TermuxAction.START_SERVICE, settings, restoreRuntime = true, restart = restart)
+        val script = when {
+            restart -> captureOutput(command, operationId = requestId)
+            keepFailureWindow ->
+                "start_status=0; $command || start_status=\$?; " +
+                    "if [ \"\$start_status\" -ne 0 ] && [ \"\$start_status\" -ne 130 ] && [ -t 0 ]; then " +
+                    "printf '%s\\n' '按回车关闭此窗口。'; IFS= read -r _ || :; fi; " +
+                    "exit \"\$start_status\""
+            else -> command
+        }
         return dispatchTrackedCommand(
             context = context,
-            arguments = arrayOf("-lc", if (restart) captureOutput(command, operationId = requestId) else command),
+            arguments = arrayOf("-lc", script),
             requestId = requestId,
             label = TermuxAction.START_SERVICE.title,
             background = TermuxAction.START_SERVICE.runInBackground

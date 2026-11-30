@@ -1984,19 +1984,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val tavernId = tavernCommand?.let { beginOperation("启动酒馆") }
         _uiState.update { it.copy(proxyStartOutputId = proxyId, tavernOutputId = tavernId) }
 
-        val needsProxy = health != ProxyHealthState.ONLINE && health != ProxyHealthState.PORT_CONFLICT
+        val needsProxy = health != ProxyHealthState.ONLINE
         if ((needsProxy || tavernId != null) && !TermuxBridge.openTermux(ctx)) {
             showMessage(TERMUX_FOREGROUND_FAILED)
         }
-        val proxyHandle = if (needsProxy) TermuxBridge.dispatchProxyStart(ctx, state.settings, proxyId) else null
+        val proxyHandle = if (needsProxy) {
+            TermuxBridge.dispatchProxyStart(ctx, state.settings, proxyId, keepFailureWindow = true)
+        } else null
         val tavernHandle = if (tavernId != null && tavernCommand != null) {
             TermuxBridge.dispatchTavernStart(ctx, tavernCommand, tavernId)
         } else null
 
-        when (health) {
-            ProxyHealthState.ONLINE -> finishOperation(proxyId, PROXY_ALREADY_ONLINE)
-            ProxyHealthState.PORT_CONFLICT -> finishOperation(proxyId, portOccupiedMessage(port), failed = true)
-            else -> recordVisibleStart(proxyId, proxyHandle, "反代", proxyPort = port)
+        if (needsProxy) {
+            recordVisibleStart(proxyId, proxyHandle, "反代", proxyPort = port)
+        } else {
+            finishOperation(proxyId, PROXY_ALREADY_ONLINE)
         }
         if (tavernId != null) recordVisibleStart(tavernId, tavernHandle, "酒馆")
         return TermuxActionHandoff.COMMAND
