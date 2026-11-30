@@ -6,10 +6,12 @@ import asyncio
 import json
 import re
 import time
+from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 from anyio import CancelScope
@@ -80,6 +82,44 @@ from aistudio_api.infrastructure.utils.logger import (
 )
 
 logger = get_logger("api.gemini")
+
+_tavern_recent_requests: deque[dict[str, int | None]] = deque(maxlen=5)
+_tavern_records_lock = Lock()
+
+
+def get_tavern_recent_requests() -> list[dict[str, int | None]]:
+    with _tavern_records_lock:
+        return list(_tavern_recent_requests)
+
+
+@dataclass
+class TavernGeneration:
+    started_at: float
+    usage: tuple[int | None, int | None] | None = None
+
+    def mark_generated(self, usage: dict[str, object] | None) -> None:
+        usage = usage or {}
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        self.usage = (
+            prompt if isinstance(prompt, int) and not isinstance(prompt, bool) else None,
+            completion if isinstance(completion, int) and not isinstance(completion, bool) else None,
+        )
+
+    def record_completed(self) -> None:
+        if self.usage is None:
+            return
+        input_tokens, output_tokens = self.usage
+        with _tavern_records_lock:
+            _tavern_recent_requests.appendleft(
+                {
+                    "completed_at_ms": time.time_ns() // 1_000_000,
+                    "duration_ms": int((time.perf_counter() - self.started_at) * 1000),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                }
+            )
+        self.usage = None
 
 
 def _effective_max_retries() -> int:
@@ -945,6 +985,7 @@ async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
+    tavern: TavernGeneration | None = None,
 ) -> GeminiGenerateContentResponse:
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
@@ -1024,7 +1065,7 @@ async def _do_generate_content(
                 ct,
             )
             cand = output.candidates[0] if output.candidates else None
-            return GeminiGenerateContentResponse(
+            response = GeminiGenerateContentResponse(
                 candidates=[
                     GeminiCandidateResponse(
                         content=GeminiContentResponse(
@@ -1038,6 +1079,9 @@ async def _do_generate_content(
                 modelVersion=normalized.model,
                 responseId=output.response_id or None,
             )
+            if tavern is not None:
+                tavern.mark_generated(output.usage)
+            return response
         except BaseException as exc:
             if not isinstance(exc, Exception):
                 if attempt_tracker is not None:
@@ -1130,13 +1174,16 @@ async def handle_gemini_generate_content(
     client: AIStudioClient,
     *,
     stream: bool,
+    tavern: TavernGeneration | None = None,
 ):
     if stream:
         return _build_gemini_streaming_response(
-            client=client, req=req, model_path=model_path
+            client=client, req=req, model_path=model_path, tavern=tavern
         )
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
-    gen_task = asyncio.create_task(_do_generate_content(model_path, req, client))
+    gen_task = asyncio.create_task(
+        _do_generate_content(model_path, req, client, tavern)
+    )
     try:
         # 前 10 秒直接等待结果；绝大多数请求在此期间返回标准对象
         return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
@@ -1163,6 +1210,8 @@ async def handle_gemini_generate_content(
                     "utf-8"
                 )
             except Exception as exc:
+                if tavern is not None:
+                    tavern.usage = None
                 code, msg, status_str = classify_gemini_error_payload(exc)
                 err_payload = {
                     "error": {
@@ -1373,6 +1422,7 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    tavern: TavernGeneration | None = None,
 ) -> StreamingResponse:
     async def stream_with_retries():
         normalized = None
@@ -1632,6 +1682,8 @@ def _build_gemini_streaming_response(
                 model_version=target_model,
                 response_id=latest_response_id,
             )
+            if stream_completed and tavern is not None:
+                tavern.mark_generated(final_usage)
         except Exception as exc:
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
             yield format_sse_error(exc)

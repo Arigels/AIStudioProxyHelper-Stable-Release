@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from aistudio_api.api.response_models import (
     GeminiCountTokensResponse,
@@ -29,26 +29,45 @@ router = APIRouter()
 
 
 @router.post(
+    "/tavern/v1beta/{model_path:path}:generateContent",
+    response_model=GeminiGenerateContentResponse,
+)
+@router.post(
     "/v1beta/{model_path:path}:generateContent",
     response_model=GeminiGenerateContentResponse,
 )
 async def generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
+    request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
     logger.debug("收到 generateContent 请求: model=%s", model_path)
-    return await handle_gemini_generate_content(model_path, req, client, stream=False)
+    return await handle_gemini_generate_content(
+        model_path,
+        req,
+        client,
+        stream=False,
+        tavern=getattr(request.state, "tavern_generation", None),
+    )
 
 
+@router.post("/tavern/v1beta/{model_path:path}:streamGenerateContent")
 @router.post("/v1beta/{model_path:path}:streamGenerateContent")
 async def stream_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
+    request: Request,
     client: AIStudioClient = Depends(get_client),
 ):
     logger.debug("收到 streamGenerateContent 请求: model=%s", model_path)
-    return await handle_gemini_generate_content(model_path, req, client, stream=True)
+    return await handle_gemini_generate_content(
+        model_path,
+        req,
+        client,
+        stream=True,
+        tavern=getattr(request.state, "tavern_generation", None),
+    )
 
 
 @router.post(

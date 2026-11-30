@@ -9,12 +9,17 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from anyio import Event, create_task_group
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
+from aistudio_api.application.api_service_gemini import (
+    TavernGeneration,
+    classify_gemini_error_payload,
+)
 from aistudio_api.config import settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -400,7 +405,10 @@ async def logging_and_dump_middleware(request, call_next):
     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
     console_dump = is_dump_requests_enabled() and not is_static
     file_dump = is_dump_to_file_enabled() and not is_static
-    dump_enabled = console_dump or file_dump
+    # 酒馆用量记录只使用生成收尾的数据，不转储请求或响应。
+    dump_enabled = (console_dump or file_dump) and not hasattr(
+        request.state, "tavern_generation"
+    )
 
     req_id = ""
     body_text = None
@@ -640,6 +648,7 @@ async def spa_navigation_middleware(request: Request, call_next):
         (
             "/api",
             "/v1beta",
+            "/tavern/v1beta",
             "/auth",
             "/assets",
             "/static",
@@ -686,6 +695,70 @@ async def root_index():
         )
         return response
     return JSONResponse({"message": "AI Studio API Web UI"})
+
+
+class TavernGenerationMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or not scope["path"].startswith("/tavern/v1beta/")
+            or not scope["path"].endswith((":generateContent", ":streamGenerateContent"))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        generation = TavernGeneration(started_at=time.perf_counter())
+        scope.setdefault("state", {})["tavern_generation"] = generation
+        disconnected = Event()
+        body_received = False
+        successful_status = False
+
+        async with create_task_group() as tasks:
+
+            async def watch_disconnect() -> None:
+                # The final request-body message has already been consumed.
+                while (await receive())["type"] != "http.disconnect":
+                    continue
+                disconnected.set()
+                tasks.cancel_scope.cancel()
+
+            async def receive_request() -> Message:
+                nonlocal body_received
+                if body_received:
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+                message = await receive()
+                if message["type"] == "http.request" and not message.get(
+                    "more_body", False
+                ):
+                    body_received = True
+                    tasks.start_soon(watch_disconnect)
+                return message
+
+            async def send_response(message: Message) -> None:
+                nonlocal successful_status
+                if message["type"] == "http.response.start":
+                    successful_status = 200 <= message["status"] < 300
+                await send(message)
+                if (
+                    successful_status
+                    and not disconnected.is_set()
+                    and message["type"] == "http.response.body"
+                    and not message.get("more_body", False)
+                ):
+                    generation.record_completed()
+
+            try:
+                await self.app(scope, receive_request, send_response)
+            finally:
+                tasks.cancel_scope.cancel()
+
+
+app.add_middleware(TavernGenerationMiddleware)
 
 
 def main():

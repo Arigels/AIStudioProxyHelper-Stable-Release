@@ -72,6 +72,7 @@ def _to_gemini_model(model_data: Mapping[str, object]) -> GeminiModelResponse:
     )
 
 
+@router.get("/tavern/v1beta/models", response_model=GeminiModelListResponse)
 @router.get("/v1beta/models", response_model=GeminiModelListResponse)
 async def list_models(
     runtime_state: RuntimeState = Depends(get_runtime_state),
