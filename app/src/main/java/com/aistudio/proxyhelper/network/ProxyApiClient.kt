@@ -11,11 +11,13 @@ import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.data.ServiceStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.ConnectException
@@ -65,22 +67,19 @@ class ProxyApiClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun probeHealth(settings: ProxySettings): Boolean =
-        probeProxyHealth(settings) == ProxyHealthState.ONLINE
-
     suspend fun probeProxyHealth(settings: ProxySettings): ProxyHealthState = withContext(Dispatchers.IO) {
         val base = settings.localBaseUrl
-        fun fetchJson(path: String, limit: Long): JSONObject? {
+        fun fetchJson(path: String, limit: Long): Pair<Int, JSONObject?> {
             val request = Request.Builder().url("$base$path").build()
             return quickClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
+                if (!response.isSuccessful) return@use response.code to null
                 val body = response.peekBody(limit + 1)
-                if (body.contentLength() > limit) return@use null
-                runCatching { JSONObject(body.string()) }.getOrNull()
+                if (body.contentLength() > limit) throw java.io.IOException("Health response exceeds probe limit")
+                response.code to runCatching { JSONObject(body.string()) }.getOrNull()
             }
         }
 
-        val health = try {
+        val (healthCode, health) = try {
             fetchJson("/health", 1024)
         } catch (error: ConnectException) {
             val refused = generateSequence<Throwable>(error) { it.cause }.any {
@@ -89,39 +88,48 @@ class ProxyApiClient {
                     it.message?.contains("Connection refused", ignoreCase = true) == true
             }
             return@withContext if (refused) ProxyHealthState.CONFIRMED_OFFLINE else ProxyHealthState.UNKNOWN
-        } catch (_: java.net.ProtocolException) {
-            return@withContext ProxyHealthState.PORT_CONFLICT
         } catch (_: java.io.IOException) {
             return@withContext ProxyHealthState.UNKNOWN
         }
-        if (health?.optString("status") != "ok") return@withContext ProxyHealthState.PORT_CONFLICT
+        if (healthCode == 404 || healthCode in 200..299 && health?.optString("status") != "ok") {
+            return@withContext ProxyHealthState.PORT_CONFLICT
+        }
+        if (healthCode !in 200..299) return@withContext ProxyHealthState.UNKNOWN
 
-        val schema = try {
+        val (schemaCode, schema) = try {
             fetchJson("/openapi.json", 256 * 1024)
         } catch (_: java.io.IOException) {
             return@withContext ProxyHealthState.UNKNOWN
         }
+        if (schemaCode == 404) return@withContext ProxyHealthState.PORT_CONFLICT
+        if (schemaCode !in 200..299) return@withContext ProxyHealthState.UNKNOWN
         val paths = schema?.optJSONObject("paths")
         if (schema?.optJSONObject("info")?.optString("title") == "AI Studio API" &&
             paths?.has("/health") == true && paths.has("/rotation")
         ) ProxyHealthState.ONLINE else ProxyHealthState.PORT_CONFLICT
     }
 
-    suspend fun fetchServiceStatus(settings: ProxySettings): ServiceStatus =
+    suspend fun fetchServiceDetails(settings: ProxySettings): ServiceStatus =
         withContext(Dispatchers.IO) {
             val base = settings.localBaseUrl
-            val now = System.currentTimeMillis()
-            val health = probeProxyHealth(settings)
-            if (health != ProxyHealthState.ONLINE) {
-                return@withContext ServiceStatus(
-                    health = health,
-                    lastError = when (health) {
-                        ProxyHealthState.PORT_CONFLICT -> "端口响应异常，请检查是否被其他服务占用。"
-                        ProxyHealthState.CONFIRMED_OFFLINE -> "端口 ${settings.port} 未监听"
-                        else -> "反代状态待确认，请查看本次输出。"
-                    },
-                    lastCheckedAt = now
-                )
+            var detailsUnavailable = false
+
+            fun readDetail(path: String, allowMissing: Boolean = false, read: (Response) -> Unit): Boolean {
+                ensureActive()
+                val loaded = runCatching {
+                    val req = Request.Builder()
+                        .url("$base$path")
+                        .applyWebAuth(settings)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    probeClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful || resp.code == 401 && path == "/config") read(resp)
+                        resp.isSuccessful || allowMissing && resp.code == 404
+                    }
+                }.getOrDefault(false)
+                if (!loaded) detailsUnavailable = true
+                return loaded
             }
 
             // 2. Check /config (protected if AISTUDIO_WEB_PASSWORD is set)
@@ -131,42 +139,25 @@ class ProxyApiClient {
             var authError: String? = null
             var yamlContent: String? = null
 
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/config")
-                    .applyWebAuth(settings)
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 401) {
-                        authEnabled = true
-                        authError = "管理后台已启用密码，请在设置中填写 Web 管理密码"
-                    } else if (resp.isSuccessful) {
-                        val body = resp.body?.string().orEmpty()
-                        val obj = JSONObject(body)
-                        signerReady = obj.optBoolean("signer_ready", false)
-                        signerRunning = obj.optBoolean("signer_running", false)
-                        authEnabled = obj.optBoolean("auth_enabled", false)
-                        yamlContent = obj.optCleanString("yaml_content").takeIf { it.isNotBlank() }
-                    }
+            readDetail("/config") { resp ->
+                if (resp.code == 401) {
+                    authEnabled = true
+                    authError = "管理后台已启用密码，请在设置中填写 Web 管理密码"
+                } else if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val obj = JSONObject(body)
+                    signerReady = obj.optBoolean("signer_ready", false)
+                    signerRunning = obj.optBoolean("signer_running", false)
+                    authEnabled = obj.optBoolean("auth_enabled", false)
+                    yamlContent = obj.optCleanString("yaml_content").takeIf { it.isNotBlank() }
                 }
             }
 
             // 2.5 Check /config/defaults & merge with yaml_content so quota tables sync with Web Admin
             var defaultsJson: JSONObject? = null
             if (authError == null) {
-                runCatching {
-                    val req = Request.Builder()
-                        .url("$base/config/defaults")
-                        .applyWebAuth(settings)
-                        .header("Accept", "application/json")
-                        .get()
-                        .build()
-                    probeClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            defaultsJson = JSONObject(resp.body?.string().orEmpty())
-                        }
-                    }
+                readDetail("/config/defaults") { resp ->
+                    defaultsJson = JSONObject(resp.body?.string().orEmpty())
                 }
             }
             val quotaPolicy: QuotaPolicySnapshot = QuotaPolicyResolver.fromConfigSources(
@@ -176,78 +167,48 @@ class ProxyApiClient {
 
             // 3. Check /api/accounts, /api/accounts/active, /rotation
             val rawAccounts = mutableListOf<AccountSummary>()
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/api/accounts")
-                    .applyWebAuth(settings)
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val arr = JSONArray(resp.body?.string().orEmpty())
-                        for (i in 0 until arr.length()) {
-                            val item = arr.optJSONObject(i) ?: continue
-                            val rawTier = listOf(
-                                item.optCleanString("tier"),
-                                item.optCleanString("plan"),
-                                item.optCleanString("subscription_tier"),
-                                item.optCleanString("quota_tier")
-                            ).firstOrNull { it.isNotBlank() } ?: "Free"
-                            rawAccounts.add(
-                                AccountSummary(
-                                    id = item.optCleanString("id"),
-                                    name = item.optCleanString("name").ifBlank { "Google Account" },
-                                    email = item.optCleanString("email").takeIf { it.isNotBlank() },
-                                    authUser = item.optCleanString("auth_user").ifBlank { "0" },
-                                    tier = rawTier,
-                                    enabled = item.optBoolean("enabled", true),
-                                    group = item.optCleanString("group").ifBlank { "default" },
-                                    lastUsed = item.optCleanString("last_used").takeIf { it.isNotBlank() }
-                                )
-                            )
-                        }
-                    }
+            val accountsLoaded = readDetail("/api/accounts") { resp ->
+                val arr = JSONArray(resp.body?.string().orEmpty())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val rawTier = listOf(
+                        item.optCleanString("tier"),
+                        item.optCleanString("plan"),
+                        item.optCleanString("subscription_tier"),
+                        item.optCleanString("quota_tier")
+                    ).firstOrNull { it.isNotBlank() } ?: "Free"
+                    rawAccounts.add(
+                        AccountSummary(
+                            id = item.optCleanString("id"),
+                            name = item.optCleanString("name").ifBlank { "Google Account" },
+                            email = item.optCleanString("email").takeIf { it.isNotBlank() },
+                            authUser = item.optCleanString("auth_user").ifBlank { "0" },
+                            tier = rawTier,
+                            enabled = item.optBoolean("enabled", true),
+                            group = item.optCleanString("group").ifBlank { "default" },
+                            lastUsed = item.optCleanString("last_used").takeIf { it.isNotBlank() }
+                        )
+                    )
                 }
             }
 
             var activeAccountId: String? = null
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/api/accounts/active")
-                    .applyWebAuth(settings)
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val obj = JSONObject(resp.body?.string().orEmpty())
-                        activeAccountId = obj.optCleanString("id").takeIf { it.isNotBlank() }
-                    }
-                }
+            readDetail("/api/accounts/active", allowMissing = true) { resp ->
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                activeAccountId = obj.optCleanString("id").takeIf { it.isNotBlank() }
             }
 
             var rotationEnabled = false
             val rotationByAccount = mutableMapOf<String, JSONObject>()
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/rotation")
-                    .applyWebAuth(settings)
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val obj = JSONObject(resp.body?.string().orEmpty())
-                        rotationEnabled = obj.optBoolean("enabled", false)
-                        val accObj = obj.optJSONObject("accounts")
-                        if (accObj != null) {
-                            val keys = accObj.keys()
-                            while (keys.hasNext()) {
-                                val k = keys.next()
-                                accObj.optJSONObject(k)?.let { rotationByAccount[k] = it }
-                            }
-                        }
+            readDetail("/rotation") { resp ->
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                rotationEnabled = obj.optBoolean("enabled", false)
+                val accObj = obj.optJSONObject("accounts")
+                if (accObj != null) {
+                    val keys = accObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        accObj.optJSONObject(k)?.let { rotationByAccount[k] = it }
                     }
                 }
             }
@@ -328,36 +289,27 @@ class ProxyApiClient {
 
             // 3.5 Check /api-keys
             val apiKeys = mutableListOf<ApiKeySummary>()
-            runCatching {
-                val req = Request.Builder()
-                    .url("$base/api-keys")
-                    .applyWebAuth(settings)
-                    .header("Accept", "application/json")
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val arr = JSONArray(resp.body?.string().orEmpty())
-                        for (i in 0 until arr.length()) {
-                            val item = arr.optJSONObject(i) ?: continue
-                            val keyVal = item.optCleanString("key")
-                            if (keyVal.isNotBlank()) {
-                                apiKeys.add(
-                                    ApiKeySummary(
-                                        name = item.optCleanString("name").ifBlank { "API Key" },
-                                        key = keyVal,
-                                        createdAt = item.optCleanString("created_at").takeIf { it.isNotBlank() }
-                                    )
-                                )
-                            }
-                        }
+            readDetail("/api-keys") { resp ->
+                val arr = JSONArray(resp.body?.string().orEmpty())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val keyVal = item.optCleanString("key")
+                    if (keyVal.isNotBlank()) {
+                        apiKeys.add(
+                            ApiKeySummary(
+                                name = item.optCleanString("name").ifBlank { "API Key" },
+                                key = keyVal,
+                                createdAt = item.optCleanString("created_at").takeIf { it.isNotBlank() }
+                            )
+                        )
                     }
                 }
             }
 
             // 4. Check /v1beta/models
+            ensureActive()
             val models = mutableListOf<String>()
-            runCatching {
+            val modelsLoaded = runCatching {
                 val apiKey = apiKeys.firstOrNull()?.key
                     ?: settings.webPassword.takeIf { it.isNotBlank() }
                     ?: settings.apiTestKey
@@ -367,26 +319,20 @@ class ProxyApiClient {
                     .get()
                     .build()
                 probeClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val obj = JSONObject(resp.body?.string().orEmpty())
-                        val arr = obj.optJSONArray("models")
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val m = arr.optJSONObject(i) ?: continue
-                                val name = m.optCleanString("name").removePrefix("models/")
-                                if (name.isNotBlank()) {
-                                    models.add(name)
-                                }
-                            }
-                        }
+                    if (!resp.isSuccessful) return@use false
+                    val arr = JSONObject(resp.body?.string().orEmpty()).getJSONArray("models")
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        val name = m.optCleanString("name").removePrefix("models/")
+                        if (name.isNotBlank()) models.add(name)
                     }
+                    true
                 }
-            }
+            }.getOrDefault(false)
 
             ServiceStatus(
-                online = true,
-                health = ProxyHealthState.ONLINE,
-                checking = false,
+                accountsLoaded = accountsLoaded,
+                modelsLoaded = modelsLoaded,
                 signerReady = signerReady,
                 signerRunning = signerRunning,
                 authEnabled = authEnabled,
@@ -396,8 +342,12 @@ class ProxyApiClient {
                 quotaPolicy = quotaPolicy,
                 apiKeys = apiKeys,
                 models = models,
-                lastError = authError,
-                lastCheckedAt = now
+                lastError = when {
+                    authError != null -> "暂无法读取反代明细。$authError"
+                    detailsUnavailable || !modelsLoaded -> "暂无法读取反代明细"
+                    else -> null
+                },
+                lastCheckedAt = System.currentTimeMillis()
             )
         }
 

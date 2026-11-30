@@ -658,7 +658,7 @@ private fun AIStudioProxyApp(
                                 onAskTavern = viewModel::askTavern,
                                 initialProblem = when {
                                     uiState.deployError != null -> "反代部署报错：${uiState.deployError}"
-                                    uiState.service.lastError != null -> "反代运行报错：${uiState.service.lastError}"
+                                    uiState.service.lastError != null -> uiState.service.lastError
                                     else -> null
                                 },
                                 embedded = true

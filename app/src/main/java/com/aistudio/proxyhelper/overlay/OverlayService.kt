@@ -36,6 +36,7 @@ import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentMode
 import com.aistudio.proxyhelper.data.ErrorCodeRules
+import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.ErrorFinding
 import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.SettingsRepository
@@ -57,7 +58,9 @@ import kotlinx.coroutines.launch
 
 /** 悬浮窗展示的快照，由 App 主界面轮询时写入。 */
 data class OverlaySnapshot(
-    val online: Boolean = false,
+    val health: ProxyHealthState = ProxyHealthState.CHECKING,
+    val changingProxy: Boolean = false,
+    val accountsLoaded: Boolean = false,
     val accountsReady: Boolean = false,
     val port: Int = 8080,
     val stage: String = "准备中",
@@ -69,7 +72,9 @@ data class OverlaySnapshot(
     val termuxInstalled: Boolean = false,
     /** 运行时完整本机地址（scheme + host + port）；为空时 UI 显示「地址获取中」，不拼默认值 */
     val localBaseUrl: String = ""
-)
+) {
+    val online: Boolean get() = health == ProxyHealthState.ONLINE
+}
 
 object OverlayState {
     var deployRequested = false
@@ -236,8 +241,9 @@ class OverlayService : Service() {
     /** 上次应用的收起态；避免每次 render 都 updateViewLayout */
     private var chromeApplied: Boolean? = null
 
-    /** online 变 false 的时刻；恢复 true 立即清零。心跳 6 秒，阈值取 15 秒≈丢两次以上 */
+    /** 当前地址连续确认离线的起点。 */
     private var offlineSince: Long = 0L
+    private var lastStatusEndpoint: String? = null
 
     /** 本次服务运行期间是否已经收到过「在线」状态；用于排除服务刚拉起时那次假掉线 */
     private var sawOnlineThisRun = false
@@ -712,7 +718,14 @@ class OverlayService : Service() {
 
         val now = System.currentTimeMillis()
         val statusStale = OverlayState.statusStale(now)
-        // 断线防抖：online 变 false 记时间戳，恢复 true 立即清零；恢复时记一次掉线事件（P1）
+        if (lastStatusEndpoint != snapshot.localBaseUrl) {
+            lastStatusEndpoint = snapshot.localBaseUrl
+            offlineSince = 0L
+            sawOnlineThisRun = false
+        }
+        val confirmedOffline = snapshot.health == ProxyHealthState.CONFIRMED_OFFLINE &&
+            !statusStale && !snapshot.changingProxy
+        // 仅在连续持有确认离线证据时累计时长。
         val wasOnlineBefore = sawOnlineThisRun
         if (snapshot.online) {
             if (snapshot.hasDeployed && !proxyEverOnline) proxyEverOnline = true
@@ -721,10 +734,12 @@ class OverlayService : Service() {
             }
             sawOnlineThisRun = true
             offlineSince = 0L
+        } else if (!confirmedOffline) {
+            offlineSince = 0L
         } else if (offlineSince == 0L) {
             offlineSince = now
         }
-        val takeover = proxyEverOnline && !snapshot.online && !statusStale &&
+        val takeover = proxyEverOnline && confirmedOffline &&
             offlineSince > 0L && now - offlineSince >= offlineThresholdMs &&
             now - rebuiltAt >= rebuildGraceMs
 
@@ -735,13 +750,15 @@ class OverlayService : Service() {
             if (deploymentPrefs.deploymentNotice) deploymentPrefs.dismissDeploymentNotice()
         }
 
-        val showDeploymentNotice = deploymentPrefs.deploymentNotice && !cookieDone && !snapshot.accountsReady && !reportMode
-        val cookieMode = !cookieDone
+        val showDeploymentNotice = deploymentPrefs.deploymentNotice && snapshot.online && !statusStale &&
+            !cookieDone && !snapshot.accountsReady && !reportMode
+        val cookieMode = !cookieDone && !statusStale && !snapshot.changingProxy &&
+            (confirmedOffline || snapshot.online && snapshot.accountsLoaded)
         val tutorialDone = cookieDone
         val showTakeover = takeover && !reportMode && tutorialDone
         val showDependencySetup = !snapshot.online && OverlayState.dependencySetup != null && !reportMode
         val guideMode = (showDeploymentNotice || cookieMode || showTakeover || showDependencySetup) && !reportMode
-        val needCookie = snapshot.online && !snapshot.accountsReady
+        val needCookie = snapshot.online && snapshot.accountsLoaded && !snapshot.accountsReady
 
         val color = when {
             snapshot.error != null -> "#EF4444"
@@ -774,6 +791,8 @@ class OverlayService : Service() {
             snapshot.error != null -> "阶段：失败（${snapshot.error}）"
             needCookie -> "阶段：反代服务已上线，请在「导入」页导入账号"
             snapshot.online -> "阶段：服务已启动"
+            snapshot.changingProxy -> snapshot.guidance
+            !snapshot.deploying -> snapshot.health.label
             else -> "阶段：${snapshot.stage}"
         }
         // 引导/断线卡期间隐藏阶段行，避免和卡片抢位置
@@ -799,7 +818,7 @@ class OverlayService : Service() {
                 lastErrorSolveButton?.visibility = View.GONE
             }
 
-            guideText?.text = "👉 ${snapshot.guidance}"
+            guideText?.text = if (statusStale) "状态待同步 · 打开 App 刷新" else "👉 ${snapshot.guidance}"
             guideText?.setTextColor(Color.parseColor("#93C5FD"))
             guideText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             guideText?.setTypeface(null, Typeface.NORMAL)
@@ -1061,11 +1080,11 @@ class OverlayService : Service() {
             proxyEverOnline
 
         when {
-            snapshot.online && !snapshot.accountsReady -> renderImportStage(tut, btn, altBtn)
+            snapshot.online && snapshot.accountsLoaded && !snapshot.accountsReady -> renderImportStage(tut, btn, altBtn)
             !snapshot.online && dependencySetup != null -> renderDependencySetup(dependencySetup, tut, btn, altBtn)
             deployingNow || !everDeployed -> renderDeployStage(tut, btn, altBtn)
             else -> {
-                tut.text = "反代服务未运行。请启动服务后再导入。"
+                tut.text = "反代未运行。请启动服务后再导入。"
                 tut.setTextColor(Color.parseColor("#DBEAFE"))
                 btn?.visibility = View.VISIBLE
                 btn?.isEnabled = true
@@ -1385,18 +1404,22 @@ class OverlayService : Service() {
         val settings = prefs.load()
         diagnoseJob?.cancel()
         val snap = OverlayState.snapshot
-        val serviceOnline = snap.online
+        val stale = OverlayState.statusStale() || snap.localBaseUrl != settings.localBaseUrl
+        val health = if (stale) ProxyHealthState.UNKNOWN else snap.health
         val log = LogCollector.getTermuxLog()
         if (log.isBlank()) {
-            showReport("暂无可用日志。请打开 Termux 查看命令输出。\n服务在线=$serviceOnline，已知报错=${snap.error ?: "无"}", openTerminal = true)
+            showReport("暂无可用日志。请打开 Termux 查看命令输出。\n反代状态=${health.label}，已知报错=${snap.error ?: "无"}", openTerminal = true)
             return
         }
         // 严格隔离：只使用用户在「解疑」页选中的那一个书签，不串用另一个途径
         val useLocal = prefs.agentUseLocal
 
         if (useLocal) {
-            if (!serviceOnline) {
-                showReport("当前 AI 书签为「本地反代」，但反代服务未运行。\n\n请先到「反代」页启动服务，或到「解疑」页底部把 AI 书签切回「自定义」。")
+            if (health != ProxyHealthState.ONLINE) {
+                val status = if (health == ProxyHealthState.PORT_CONFLICT) {
+                    ProxyHealthState.PORT_CONFLICT_MESSAGE
+                } else health.label
+                showReport("当前 AI 书签为「本地反代」。$status\n\n请到「反代」页检查服务，或到「解疑」页切换书签。")
                 return
             }
             if (prefs.agentLocalModel.isBlank()) {
@@ -1426,7 +1449,7 @@ class OverlayService : Service() {
                 localApiKey = prefs.agentLocalKey.ifBlank { "aistudio-api" }
             )
             val payload = buildString {
-                appendLine("【当前反代状态】在线=${snap.online}，端口=${settings.port}，阶段=${snap.stage}，已知报错=${snap.error ?: "无"}")
+                appendLine("【当前反代状态】${health.label}，端口=${settings.port}，阶段=${snap.stage}，已知报错=${snap.error ?: "无"}")
                 appendLine("【最近命令日志】")
                 appendLine(log.ifBlank { "（空）" })
             }

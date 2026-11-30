@@ -39,7 +39,10 @@ import com.aistudio.proxyhelper.termux.TermuxCommandOutcome
 import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
 import com.aistudio.proxyhelper.termux.TermuxRuntimeResult
 import com.aistudio.proxyhelper.termux.TermuxDispatchResult
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,7 +102,7 @@ data class RuntimeInstallFailure(
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
     val environment: EnvironmentStatus = EnvironmentStatus(),
-    val service: ServiceStatus = ServiceStatus(),
+    val service: ServiceStatus = ServiceStatus(checking = true),
     val hasDeployed: Boolean = false,
     val checkingTermux: Boolean = false,
     val termuxExternalCall: TermuxExternalCallState = TermuxExternalCallState.UNKNOWN,
@@ -151,20 +154,18 @@ data class MainUiState(
     val busyAccountId: String? = null,
     /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
     val bulkToggling: Boolean = false,
-    /** 第一次服务状态请求已返回（无论在线 / 离线）；用于启动分流，不能用 checking 判断 */
-    val statusLoaded: Boolean = false,
-    val proxyHealthState: ProxyHealthState = ProxyHealthState.UNKNOWN,
     val tavernStartCommand: String = "",
     val tavernOutputId: String? = null,
     val proxyStartOutputId: String? = null,
-    /** 上次确认在线的时间；0 表示从没在线过。用于首屏占位 */
-    val lastOnlineAt: Long = 0L,
+    val visibleProxyStartId: String? = null,
     /** 最近一次网络结论；null 表示网络正常或尚未判定，不显示提示 */
     val networkVerdict: NetworkVerdict? = null,
     /** 最近一次识别到的错误（只读展示用，悬浮窗与账号页共用） */
     val lastError: ErrorFinding? = null,
     val lastErrorAt: Long? = null
 ) {
+    val statusLoaded: Boolean get() = service.health != ProxyHealthState.CHECKING
+
     val hasUsableClientAccount: Boolean
         get() = service.accounts.any { it.enabled && it.isAvailable && !it.sessionExpired }
 
@@ -178,7 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val ACTION_DISPATCH_POLL_INTERVAL_MS = 1500L
         private const val ACTION_DISPATCH_TIMEOUT_MS = 20_000L
-        private const val PROXY_PORT_CONFLICT = "端口响应异常，请检查是否被其他服务占用。"
+        private const val PROXY_PORT_CONFLICT = ProxyHealthState.PORT_CONFLICT_MESSAGE
         private const val PROXY_UNCONFIRMED = "反代状态待确认，请查看本次输出。"
         private const val TERMUX_PROBE_UNCONFIRMED = "未收到 Termux 检测结果，请重新检测。"
         private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
@@ -215,9 +216,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var runtimeJob: Job? = null
     private var runtimeInstallJob: Job? = null
-    // 这些序号只在 ViewModel 的主线程协程里读写。
-    private var serviceSnapshotSequence = 0L
-    private var appliedServiceSnapshotSequence = 0L
+    // 状态刷新、在途请求和启停代次均由主线程协程协调。
+    private var serviceGeneration = 0L
+    private val healthProbes = mutableMapOf<String, Deferred<ProxyHealthState>>()
+    private var statusRefresh: Deferred<Unit>? = null
+    private var detailsRefresh: Deferred<ServiceStatus?>? = null
+    private var confirmedOnlineAt: Long? = null
     private var quotaDetectionSequence = 0L
     private var dependencyJob: Job? = null
     private data class VisibleStart(val tavernCommand: String?)
@@ -232,7 +236,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         MainUiState(
             settings = settingsRepo.load(),
-            lastOnlineAt = settingsRepo.lastOnlineAt,
             environment = EnvironmentChecker.inspect(application),
             hasDeployed = settingsRepo.hasDeployed,
             dependencySetup = OverlayState.dependencySetup ?: restorePendingDependency(),
@@ -282,29 +285,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var round = 0
             while (isActive) {
-                if (round == 0) {
-                    // 首屏先进「正在确认」，用上次已知在线状态做占位
-                    _uiState.update {
-                        it.copy(
-                            service = it.service.copy(checking = true),
-                            lastOnlineAt = settingsRepo.lastOnlineAt
-                        )
-                    }
-                    // 轻量探测成功即先判在线，明细交给下面的深抓补齐
-                    val settings = _uiState.value.settings
-                    if (settingsRepo.deploymentId.isEmpty() && apiClient.probeHealth(settings) &&
-                        settingsRepo.deploymentId.isEmpty() && !blocksServicePolling() &&
-                        settings === _uiState.value.settings && appliedServiceSnapshotSequence == 0L
-                    ) {
-                        _uiState.update {
-                            it.copy(
-                                service = it.service.copy(online = true, checking = true),
-                                statusLoaded = true,
-                                proxyHealthState = ProxyHealthState.ONLINE
-                            )
-                        }
-                    }
-                }
                 if (termuxProbePending) checkTermuxExternalCall()
                 refreshServiceStatus(silent = true)
                 // 同步刷新悬浮窗授权与运行状态：用户从系统设置返回后界面立即切换为「开启/关闭」
@@ -327,9 +307,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         if (now - lastVerdictAt < 60_000L) return
         lastVerdictAt = now
+        val settings = _uiState.value.settings
+        val generation = serviceGeneration
         viewModelScope.launch {
-            val verdict = NetworkJudge.judge(getApplication(), _uiState.value.settings)
-            _uiState.update { it.copy(networkVerdict = verdict) }
+            val verdict = NetworkJudge.judge(getApplication(), settings)
+            if (generation == serviceGeneration && !_uiState.value.service.online) {
+                _uiState.update { it.copy(networkVerdict = verdict) }
+            }
         }
     }
 
@@ -440,79 +424,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun acceptServiceSnapshot(sequence: Long, settings: ProxySettings): Boolean {
-        if (sequence <= appliedServiceSnapshotSequence || settings !== _uiState.value.settings) {
-            return false
-        }
-        appliedServiceSnapshotSequence = sequence
-        return true
+    private fun invalidateServiceRefresh() {
+        serviceGeneration++
+        healthProbes.clear()
+        statusRefresh = null
+        detailsRefresh?.cancel()
+        detailsRefresh = null
     }
 
     private fun blocksServicePolling(): Boolean =
-        _uiState.value.activeProxyAction.let { it == TermuxAction.START_SERVICE || it == TermuxAction.STOP_SERVICE }
+        when (_uiState.value.activeProxyAction) {
+            TermuxAction.START_SERVICE, TermuxAction.STOP_SERVICE -> true
+            TermuxAction.INSTALL_AND_START -> settingsRepo.deploymentId.isEmpty()
+            else -> false
+        }
 
-    fun refreshServiceStatus(silent: Boolean = false) {
-        if (blocksServicePolling()) return
-        viewModelScope.launch {
-            if (!silent) {
-                _uiState.update { it.copy(service = it.service.copy(checking = true)) }
-            }
-            val currentSettings = _uiState.value.settings
+    fun refreshServiceStatus(silent: Boolean = false): Deferred<Unit>? {
+        if (blocksServicePolling()) return null
+        if (!silent) _uiState.update { it.copy(service = it.service.copy(checking = true)) }
+        statusRefresh?.takeUnless { it.isCompleted }?.let { return it }
+
+        val settings = _uiState.value.settings
+        val generation = serviceGeneration
+        val attempt = settingsRepo.deploymentId
+        return viewModelScope.async<Unit>(start = CoroutineStart.LAZY) {
             val wasOnline = _uiState.value.service.online
-            val attempt = settingsRepo.deploymentId
-            val sequence = ++serviceSnapshotSequence
-            val status = apiClient.fetchServiceStatus(currentSettings)
-            if (attempt != settingsRepo.deploymentId || currentSettings !== _uiState.value.settings) return@launch
-            if (sequence <= appliedServiceSnapshotSequence) return@launch
-            if (blocksServicePolling()) return@launch
-            if (attempt.isNotEmpty()) reconcileDeployment(attempt, currentSettings, status.health)
-            val reconciledAttempt = settingsRepo.deploymentId
-            if (reconciledAttempt.isNotEmpty() && status.online) return@launch
-            if (!acceptServiceSnapshot(sequence, currentSettings)) return@launch
-            if (status.online && attempt.isEmpty()) {
-                // 空闲时识别升级前或手动运行的既有服务。部署中由该次回执和探测共同确认。
-                if (!_uiState.value.service.online) {
-                    LogCollector.append("[部署] verified online port=${currentSettings.port}")
-                }
-                settingsRepo.hasDeployed = true
-                settingsRepo.deploySucceeded = true
-                OverlayState.deployStartedAt = 0L
+            var health = probeFreshProxyHealth(settings)
+            if (!isCurrentRefresh(settings, generation, attempt)) return@async
+            if (health == ProxyHealthState.UNKNOWN && wasOnline) {
+                delay(350L)
+                if (!isCurrentRefresh(settings, generation, attempt)) return@async
+                health = probeFreshProxyHealth(settings)
+                if (!isCurrentRefresh(settings, generation, attempt)) return@async
             }
-            _uiState.update {
-                it.copy(
-                    service = status,
-                    statusLoaded = true,
-                    proxyHealthState = status.health,
-                    networkVerdict = if (status.online) null else it.networkVerdict,
-                    hasDeployed = settingsRepo.hasDeployed,
-                    deploySucceeded = settingsRepo.deploySucceeded
-                )
+            if (attempt.isNotEmpty()) reconcileDeployment(attempt, settings, health)
+            val currentAttempt = settingsRepo.deploymentId
+            if (currentAttempt.isNotEmpty() && health == ProxyHealthState.ONLINE) {
+                _uiState.update { it.copy(service = it.service.copy(checking = false)) }
+                return@async
             }
-            if (status.online) {
-                settingsRepo.lastOnlineAt = System.currentTimeMillis()
-                if (status.accounts.isNotEmpty()) {
-                    markImportConfirmed()
-                }
-            }
-            if (!status.online && (!silent || wasOnline)) {
+            applyProxyHealth(settings, health)
+            if (health == ProxyHealthState.ONLINE) {
+                refreshServiceDetails(settings, generation, currentAttempt)
+            } else if (!silent || wasOnline) {
                 judgeNetworkOnce()
             }
-            updateOverlaySnapshot(status)
+        }.also {
+            statusRefresh = it
+            it.start()
         }
+    }
+
+    private fun isCurrentRefresh(settings: ProxySettings, generation: Long, attempt: String): Boolean =
+        generation == serviceGeneration && settings === _uiState.value.settings &&
+            attempt == settingsRepo.deploymentId && !blocksServicePolling()
+
+    private fun refreshServiceDetails(settings: ProxySettings, generation: Long, attempt: String) {
+        if (detailsRefresh?.isActive == true) return
+        detailsRefresh = viewModelScope.async(start = CoroutineStart.LAZY) {
+            val details = apiClient.fetchServiceDetails(settings)
+            val current = _uiState.value.service
+            if (!isCurrentRefresh(settings, generation, attempt) || !current.online) return@async null
+            val status = details.copy(health = current.health, checking = current.checking)
+            if (status.accounts.isNotEmpty()) markImportConfirmed()
+            _uiState.update { it.copy(service = status) }
+            updateOverlaySnapshot(status)
+            status
+        }
+        detailsRefresh?.start()
     }
 
     private fun updateOverlaySnapshot(status: ServiceStatus) {
         val ctx = getApplication<Application>()
         val termuxInstalled = EnvironmentChecker.isTermuxInstalled(ctx)
         val phase = ProgressTracker.analyze(LogCollector.getLog(200))
-        val visibleError = if (status.online) null else phase.error
         val state = _uiState.value
+        val changingProxy = state.activeProxyAction != null || state.visibleProxyStartId != null || state.deploying
+        val visibleError = phase.error.takeIf {
+            !status.online && (state.deploying ||
+                status.health == ProxyHealthState.CONFIRMED_OFFLINE && !changingProxy)
+        }
         val verdict = state.networkVerdict
         val guidance = when {
-            status.online && status.accounts.isEmpty() ->
+            status.online && status.accountsLoaded && status.accounts.isEmpty() ->
                 "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
             status.online -> "反代运行中 · 本机地址可在悬浮窗复制"
-            !status.online && verdict != null -> verdict.message
+            status.health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
+            state.activeProxyAction == TermuxAction.STOP_SERVICE -> "停止中…"
+            changingProxy && !state.deploying -> "启动中…"
+            status.health == ProxyHealthState.CHECKING -> status.health.label
+            status.health == ProxyHealthState.UNKNOWN && !state.deploying -> status.health.label
+            verdict != null -> verdict.message
             visibleError != null && visibleError.contains("403") ->
                 "Google 拒绝了访问：先确认梯子正常，再重新导入 Cookie"
             visibleError != null -> "出错了，点开 App 按提示修复"
@@ -545,7 +547,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         OverlayState.update(
             OverlaySnapshot(
-                online = status.online,
+                health = status.health,
+                changingProxy = changingProxy,
+                accountsLoaded = status.accountsLoaded,
                 accountsReady = status.accounts.isNotEmpty(),
                 port = state.settings.port,
                 stage = phase.label,
@@ -569,16 +573,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repoUrl = settingsRepo.resolveRepoUrl(newSettings.repoUrl),
             apiTestKey = newSettings.apiTestKey.trim().ifBlank { "aistudio-api" }
         )
+        val previous = _uiState.value
+        val sameEndpoint = normalized.localBaseUrl == previous.settings.localBaseUrl
+        if (!sameEndpoint) {
+            confirmedOnlineAt = null
+            lastVerdictAt = 0L
+        }
+        invalidateServiceRefresh()
         settingsRepo.save(normalized)
         _uiState.update {
             it.copy(
                 settings = normalized,
-                service = ServiceStatus(checking = true),
-                proxyHealthState = ProxyHealthState.UNKNOWN,
-                statusLoaded = false,
+                service = ServiceStatus(
+                    health = if (sameEndpoint) {
+                        previous.service.health
+                    } else ProxyHealthState.CHECKING,
+                    checking = true
+                ),
+                networkVerdict = if (sameEndpoint) it.networkVerdict else null,
+                visibleProxyStartId = null,
                 snackbarMessage = "部署配置已保存（端口 ${normalized.port}）"
             )
         }
+        updateOverlaySnapshot(_uiState.value.service)
         refreshServiceStatus(silent = false)
     }
 
@@ -940,10 +957,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (tracked) {
             val id = beginOperation(action.title)
-            appliedServiceSnapshotSequence = ++serviceSnapshotSequence
+            invalidateServiceRefresh()
             _uiState.update {
-                it.copy(activeProxyAction = action)
+                it.copy(activeProxyAction = action, visibleProxyStartId = null)
             }
+            updateOverlaySnapshot(_uiState.value.service)
             viewModelScope.launch {
                 val generation = termuxPermissionGeneration
                 try {
@@ -983,7 +1001,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     when {
                         health == ProxyHealthState.PORT_CONFLICT || health == ProxyHealthState.UNKNOWN -> {
-                            applyProxyHealth(settings, health)
+                            if (health == ProxyHealthState.PORT_CONFLICT || !_uiState.value.service.online) {
+                                applyProxyHealth(settings, health)
+                            }
                             val result = if (health == ProxyHealthState.PORT_CONFLICT) PROXY_PORT_CONFLICT else PROXY_UNCONFIRMED
                             finishOperation(id, result, failed = true)
                             return@launch
@@ -1034,8 +1054,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } finally {
                     if (!deploy || settingsRepo.deploymentId != id) {
-                        appliedServiceSnapshotSequence = ++serviceSnapshotSequence
+                        invalidateServiceRefresh()
                         _uiState.update { it.copy(activeProxyAction = null) }
+                        updateOverlaySnapshot(_uiState.value.service)
                         refreshServiceStatus(silent = true)
                     }
                 }
@@ -1084,15 +1105,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val previous = _uiState.value.service
         val online = health == ProxyHealthState.ONLINE
         val status = (if (online && previous.online) previous else ServiceStatus()).copy(
-            online = online, checking = false, health = health, lastCheckedAt = System.currentTimeMillis()
+            checking = false, health = health
         )
         if (online) {
+            if (!previous.online) LogCollector.append("[部署] verified online port=${settings.port}")
+            confirmedOnlineAt = android.os.SystemClock.elapsedRealtime()
             settingsRepo.hasDeployed = true
             settingsRepo.deploySucceeded = true
-            settingsRepo.lastOnlineAt = status.lastCheckedAt
+            OverlayState.deployStartedAt = 0L
+        } else {
+            confirmedOnlineAt = null
+            detailsRefresh?.cancel()
+            detailsRefresh = null
         }
         _uiState.update {
-            it.copy(service = status, statusLoaded = true, proxyHealthState = health,
+            it.copy(service = status, networkVerdict = if (online) null else it.networkVerdict,
+                visibleProxyStartId = if (online) null else it.visibleProxyStartId,
                 hasDeployed = settingsRepo.hasDeployed, deploySucceeded = settingsRepo.deploySucceeded)
         }
         updateOverlaySnapshot(status)
@@ -1532,46 +1560,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshQuotaDetection(showToast: Boolean = true) {
         viewModelScope.launch {
-            val sequence = ++serviceSnapshotSequence
-            quotaDetectionSequence = sequence
+            val sequence = ++quotaDetectionSequence
+            val generation = serviceGeneration
             _uiState.update { it.copy(quotaChecking = true) }
             try {
-                val currentSettings = _uiState.value.settings
-                val attempt = settingsRepo.deploymentId
-                val status = apiClient.fetchServiceStatus(currentSettings)
-                if (sequence != quotaDetectionSequence || attempt != settingsRepo.deploymentId) return@launch
-                if (attempt.isNotEmpty() && status.online) return@launch
-                if (blocksServicePolling()) return@launch
-                if (!acceptServiceSnapshot(sequence, currentSettings)) return@launch
-                if (status.online && attempt.isEmpty()) {
-                    settingsRepo.hasDeployed = true
-                    settingsRepo.deploySucceeded = true
-                    OverlayState.deployStartedAt = 0L
+                val refresh = refreshServiceStatus(silent = true) ?: return@launch
+                refresh.await()
+                if (generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
+                val details = detailsRefresh?.await()
+                if (!showToast || generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
+                val status = _uiState.value.service
+                val message = when {
+                    status.health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
+                    !status.online -> status.health.label
+                    details == null -> "暂无法读取反代明细"
+                    details.lastError != null -> details.lastError
+                    else -> {
+                        val todayCalls = details.accounts.sumOf { it.todayTotalRequests }
+                        "已同步管理台数据：${details.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${details.models.size} 个"
+                    }
                 }
-                if (status.online && status.accounts.isNotEmpty()) {
-                    markImportConfirmed()
-                }
-                val msg = if (!showToast) {
-                    null
-                } else if (!status.online) {
-                    status.lastError ?: "反代服务未运行，请先到「反代」页启动服务"
-                } else if (status.lastError != null) {
-                    status.lastError
-                } else {
-                    val todayCalls = status.accounts.sumOf { it.todayTotalRequests }
-                    "已同步管理台数据：${status.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${status.models.size} 个"
-                }
-                _uiState.update {
-                    it.copy(
-                        service = status,
-                        statusLoaded = true,
-                        proxyHealthState = status.health,
-                        hasDeployed = settingsRepo.hasDeployed,
-                        deploySucceeded = settingsRepo.deploySucceeded,
-                        snackbarMessage = msg ?: it.snackbarMessage
-                    )
-                }
-                updateOverlaySnapshot(status)
+                showMessage(message)
             } finally {
                 if (sequence == quotaDetectionSequence) {
                     _uiState.update { it.copy(quotaChecking = false) }
@@ -1761,8 +1770,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 严格按用户保存的单一书签执行：自定义 或 本地反代，绝不串用两个途径
         val config = buildAgentConfig()
         if (config.useLocalProxy && !state.service.online) {
+            val health = state.service.health
+            val status = if (health == ProxyHealthState.PORT_CONFLICT) PROXY_PORT_CONFLICT else health.label
             _uiState.update {
-                it.copy(agentAnswer = "当前书签为「本地反代」，但反代服务未运行。请先去「反代」页启动反代，或切到「自定义」书签。")
+                it.copy(agentAnswer = "当前书签为「本地反代」。$status 请到「反代」页检查服务，或切换书签。")
             }
             return
         }
@@ -1977,8 +1988,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         val port = state.settings.port.coerceIn(1024, 65535)
         // 只复用近期确认的结果，启动点击本身无需发起探测。
-        val healthAge = System.currentTimeMillis() - state.service.lastCheckedAt
-        val health = if (healthAge in 0..START_HEALTH_MAX_AGE_MS) state.service.health else ProxyHealthState.UNKNOWN
+        val healthAge = confirmedOnlineAt?.let { now - it }
+        val health = if (healthAge != null && healthAge in 0..START_HEALTH_MAX_AGE_MS) {
+            state.service.health
+        } else ProxyHealthState.UNKNOWN
         val proxyId = beginOperation("启动反代")
         val tavernCommand = request.tavernCommand
         val tavernId = tavernCommand?.let { beginOperation("启动酒馆") }
@@ -1996,12 +2009,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else null
 
         if (needsProxy) {
+            if (proxyHandle?.dispatched == true) {
+                invalidateServiceRefresh()
+                _uiState.update { it.copy(visibleProxyStartId = proxyId) }
+                updateOverlaySnapshot(_uiState.value.service)
+                refreshServiceStatus(silent = true)
+                viewModelScope.launch {
+                    delay(ACTION_DISPATCH_TIMEOUT_MS)
+                    finishVisibleProxyStart(proxyId)
+                }
+            }
             recordVisibleStart(proxyId, proxyHandle, "反代", proxyPort = port)
         } else {
             finishOperation(proxyId, PROXY_ALREADY_ONLINE)
         }
         if (tavernId != null) recordVisibleStart(tavernId, tavernHandle, "酒馆")
         return TermuxActionHandoff.COMMAND
+    }
+
+    private fun finishVisibleProxyStart(id: String) {
+        if (_uiState.value.visibleProxyStartId != id) return
+        _uiState.update { it.copy(visibleProxyStartId = null) }
+        updateOverlaySnapshot(_uiState.value.service)
+        refreshServiceStatus(silent = true)
     }
 
     private fun recordVisibleStart(id: String, handle: TermuxDispatchHandle?, label: String, proxyPort: Int? = null) {
@@ -2025,6 +2055,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } finally {
                 handle.cancelWait()
+                if (proxyPort != null) finishVisibleProxyStart(id)
                 startResultJobs.remove(id)
             }
         }
@@ -2118,8 +2149,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private suspend fun probeFreshProxyHealth(settings: ProxySettings): ProxyHealthState =
-        apiClient.probeProxyHealth(settings)
+    private suspend fun probeFreshProxyHealth(settings: ProxySettings): ProxyHealthState {
+        val endpoint = settings.localBaseUrl
+        val probe = healthProbes[endpoint]?.takeUnless { it.isCompleted }
+            ?: viewModelScope.async(start = CoroutineStart.LAZY) { apiClient.probeProxyHealth(settings) }
+                .also {
+                    healthProbes[endpoint] = it
+                    it.start()
+                }
+        return try {
+            probe.await()
+        } finally {
+            if (probe.isCompleted && healthProbes[endpoint] === probe) healthProbes.remove(endpoint)
+        }
+    }
 
     override fun onCleared() {
         interruptDependencyWait()
@@ -2131,7 +2174,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         val env = EnvironmentChecker.inspect(ctx)
         val settings = _uiState.value.settings
-        val status = apiClient.fetchServiceStatus(settings)
+        val health = probeFreshProxyHealth(settings)
+        val status = if (health == ProxyHealthState.ONLINE) {
+            apiClient.fetchServiceDetails(settings).copy(health = health)
+        } else ServiceStatus(health = health)
         return buildString {
             appendLine("服务在线：${status.online}")
             appendLine("端口：${settings.port}")

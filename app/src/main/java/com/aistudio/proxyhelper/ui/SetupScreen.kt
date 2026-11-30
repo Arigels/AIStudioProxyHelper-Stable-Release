@@ -810,8 +810,8 @@ private fun RestartProxyCard(
     var showClearConfirm by remember { mutableStateOf(false) }
     var showTooLongError by remember { mutableStateOf(false) }
     val showInputArea = savedCommand.isEmpty() || isEditing
-    val isConfirmedOffline = uiState.deploySucceeded &&
-        uiState.proxyHealthState == ProxyHealthState.CONFIRMED_OFFLINE
+    val isConfirmedOffline = uiState.deploySucceeded && uiState.activeProxyAction == null &&
+        uiState.visibleProxyStartId == null && uiState.service.health == ProxyHealthState.CONFIRMED_OFFLINE
     val cardColors = if (isConfirmedOffline) {
         CardDefaults.elevatedCardColors(containerColor = Color(0xFFFFF1F2))
     } else {
@@ -972,7 +972,10 @@ private fun RestartProxyCard(
                 }
             }
 
-            if (uiState.deploySucceeded || uiState.hasDeployed) {
+            val health = uiState.service.health
+            val canStartExisting = uiState.deploySucceeded || uiState.hasDeployed ||
+                health == ProxyHealthState.UNKNOWN || health == ProxyHealthState.PORT_CONFLICT
+            if (canStartExisting) {
                 Button(
                     onClick = onLaunchTavernAndProxy,
                     enabled = !isEditing && uiState.activeProxyAction == null && !uiState.deploying &&
@@ -984,18 +987,18 @@ private fun RestartProxyCard(
                 }
             }
 
-            val health = uiState.proxyHealthState
             val action = when {
                 health == ProxyHealthState.ONLINE -> TermuxAction.STOP_SERVICE
-                uiState.deploySucceeded || uiState.hasDeployed -> TermuxAction.START_SERVICE
+                canStartExisting -> TermuxAction.START_SERVICE
                 else -> TermuxAction.INSTALL_AND_START
             }
             val label = when (uiState.activeProxyAction) {
                 TermuxAction.STOP_SERVICE -> "停止中…"
                 TermuxAction.START_SERVICE, TermuxAction.INSTALL_AND_START -> "启动中…"
-                else -> when (action) {
-                    TermuxAction.STOP_SERVICE -> "停止反代"
-                    TermuxAction.START_SERVICE -> "启动反代"
+                else -> when {
+                    uiState.visibleProxyStartId != null -> "启动中…"
+                    action == TermuxAction.STOP_SERVICE -> "停止反代"
+                    action == TermuxAction.START_SERVICE -> "启动反代"
                     else -> "一键部署反代"
                 }
             }
@@ -1019,14 +1022,6 @@ private fun RestartProxyCard(
             ) {
                 Text("复制启动反代命令")
             }
-            val healthMessage = when {
-                !uiState.statusLoaded -> "正在确认反代状态…"
-                health == ProxyHealthState.PORT_CONFLICT -> "端口响应异常，请检查是否被其他服务占用。"
-                health == ProxyHealthState.UNKNOWN -> "反代状态待确认，请查看本次输出。"
-                else -> null
-            }
-            if (healthMessage != null) Text(healthMessage, style = MaterialTheme.typography.bodySmall)
-
             val launchResults = listOfNotNull(uiState.proxyStartOutputId, uiState.tavernOutputId)
             launchResults.forEach { id ->
                 uiState.operations.firstOrNull { it.id == id }?.let { operation ->
@@ -1111,9 +1106,11 @@ private fun ServiceStatusCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = when {
-                            service.online -> "反代服务正在运行"
-                            !uiState.statusLoaded -> "正在确认反代服务状态…"
-                            else -> "未检测到反代服务，端口 ${settings.port} 未监听"
+                            uiState.activeProxyAction == TermuxAction.STOP_SERVICE -> "停止中…"
+                            uiState.activeProxyAction == TermuxAction.START_SERVICE ||
+                                uiState.activeProxyAction == TermuxAction.INSTALL_AND_START ||
+                                uiState.visibleProxyStartId != null -> "启动中…"
+                            else -> service.health.label
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
@@ -1129,9 +1126,16 @@ private fun ServiceStatusCard(
                 }
             }
 
-            if (!service.online && !uiState.statusLoaded && uiState.lastOnlineAt > 0L) {
+            if (service.health == ProxyHealthState.PORT_CONFLICT) {
                 Text(
-                    text = "上次运行：在线，正在确认…",
+                    text = ProxyHealthState.PORT_CONFLICT_MESSAGE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            service.lastError?.let { message ->
+                Text(
+                    text = message,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1144,7 +1148,8 @@ private fun ServiceStatusCard(
                 StatusMetricChip(
                     label = "签名引擎",
                     value = when {
-                        !service.online -> "未启动"
+                        service.health == ProxyHealthState.CONFIRMED_OFFLINE -> "未启动"
+                        !service.online || service.lastError != null && service.signerReady == null -> "-"
                         service.signerRunning == true -> "运行中"
                         service.signerReady == true -> "已就绪"
                         else -> "检测中"
@@ -1153,12 +1158,12 @@ private fun ServiceStatusCard(
                 )
                 StatusMetricChip(
                     label = "账号",
-                    value = if (service.online) "${service.accounts.size}" else "-",
+                    value = if (service.accountsLoaded) "${service.accounts.size}" else "-",
                     modifier = Modifier.weight(1f)
                 )
                 StatusMetricChip(
                     label = "模型",
-                    value = if (service.online) "${service.models.size}" else "-",
+                    value = if (service.modelsLoaded) "${service.models.size}" else "-",
                     modifier = Modifier.weight(1f)
                 )
             }

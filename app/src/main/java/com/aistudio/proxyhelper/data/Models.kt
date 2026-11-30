@@ -143,8 +143,16 @@ data class ApiKeySummary(
     val createdAt: String? = null
 )
 
-enum class ProxyHealthState {
-    UNKNOWN, ONLINE, CONFIRMED_OFFLINE, PORT_CONFLICT
+enum class ProxyHealthState(val label: String) {
+    CHECKING("正在确认反代状态…"),
+    UNKNOWN("暂无法确认"),
+    ONLINE("运行中"),
+    CONFIRMED_OFFLINE("反代未运行"),
+    PORT_CONFLICT("端口响应异常");
+
+    companion object {
+        const val PORT_CONFLICT_MESSAGE = "反代暂不可用。当前端口由其他服务响应。请检查端口后再试。"
+    }
 }
 
 data class TermuxOperation(
@@ -157,7 +165,6 @@ data class TermuxOperation(
 )
 
 data class ServiceStatus(
-    val online: Boolean = false,
     val checking: Boolean = false,
     val signerReady: Boolean? = null,
     val signerRunning: Boolean? = null,
@@ -170,8 +177,12 @@ data class ServiceStatus(
     val models: List<String> = emptyList(),
     val lastError: String? = null,
     val lastCheckedAt: Long = 0L,
-    val health: ProxyHealthState = ProxyHealthState.UNKNOWN
-)
+    val health: ProxyHealthState = ProxyHealthState.CHECKING,
+    val accountsLoaded: Boolean = false,
+    val modelsLoaded: Boolean = false
+) {
+    val online: Boolean get() = health == ProxyHealthState.ONLINE
+}
 
 data class ImportResult(
     val success: Boolean,
