@@ -151,6 +151,7 @@ data class MainUiState(
     val showSecurityKeyDialog: Boolean = false,
     val savingSecurityKeys: Boolean = false,
     val quotaChecking: Boolean = false,
+    val savingUsageRecording: Boolean = false,
     val expandedQuotaAccountIds: Set<String> = emptySet(),
     val busyAccountId: String? = null,
     /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
@@ -1480,6 +1481,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (sequence == quotaDetectionSequence) {
                     _uiState.update { it.copy(quotaChecking = false) }
                 }
+            }
+        }
+    }
+
+    fun setUsageRecording(enabled: Boolean) {
+        val state = _uiState.value
+        val confirmed = state.service.usageRecordingEnabled
+        if (state.savingUsageRecording || !state.service.online ||
+            confirmed == null || confirmed == enabled || blocksServicePolling()
+        ) return
+
+        val generation = serviceGeneration
+        _uiState.update { it.copy(savingUsageRecording = true) }
+        viewModelScope.launch {
+            try {
+                val saved = apiClient.setUsageRecording(state.settings, enabled)
+                val current = _uiState.value
+                if (generation != serviceGeneration || current.settings !== state.settings || !current.service.online) {
+                    return@launch
+                }
+                if (saved == null) {
+                    showMessage("记录设置未保存，请重试。")
+                } else {
+                    // A detail request started before the write may still carry the old switch value.
+                    detailsRefresh?.cancel()
+                    detailsRefresh = null
+                    _uiState.update { it.copy(service = it.service.copy(usageRecordingEnabled = saved)) }
+                }
+            } finally {
+                _uiState.update { it.copy(savingUsageRecording = false) }
             }
         }
     }

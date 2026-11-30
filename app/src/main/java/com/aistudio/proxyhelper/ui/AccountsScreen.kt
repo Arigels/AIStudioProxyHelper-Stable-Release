@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -54,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -63,6 +65,7 @@ import com.aistudio.proxyhelper.data.AccountSummary
 import com.aistudio.proxyhelper.data.ErrorCodeRules
 import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
+import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
@@ -94,6 +97,7 @@ private val FALLBACK_DISPLAY_MODELS = listOf(
 @Composable
 fun AccountsScreen(
     uiState: MainUiState,
+    onSetUsageRecording: (Boolean) -> Unit,
     onRefreshQuota: () -> Unit,
     onSetQuotaAccountsExpanded: (Set<String>, Boolean) -> Unit,
     onOpenConsole: () -> Unit,
@@ -116,7 +120,7 @@ fun AccountsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        TavernRecentRecords(uiState.service)
+        TavernRecentRecords(uiState.service, uiState.savingUsageRecording, onSetUsageRecording)
 
         val lastFinding = uiState.lastError
         val lastFindingAt = uiState.lastErrorAt
@@ -188,39 +192,70 @@ fun AccountsScreen(
 }
 
 @Composable
-private fun TavernRecentRecords(service: ServiceStatus) {
+private fun TavernRecentRecords(
+    service: ServiceStatus,
+    saving: Boolean,
+    onSetUsageRecording: (Boolean) -> Unit
+) {
     val records = service.tavernRecentRequests
-    val message = when (service.tavernRecordsAvailability) {
-        TavernRecordsAvailability.UNAVAILABLE -> "暂无法读取酒馆请求记录"
-        TavernRecordsAvailability.UNSUPPORTED ->
-            "当前反代版本暂不支持酒馆记录。\n" +
-                "如需启用，请在「反代」页停止反代，再在「维护与修复」中点击「更新并重新编译修复」。\n" +
-                "等反代重新运行后，点击「复制酒馆地址」，填入酒馆 Google AI Studio 的反代地址。"
-        TavernRecordsAvailability.AVAILABLE -> if (records.isEmpty()) "暂无酒馆请求记录" else null
+    val recordingEnabled = service.usageRecordingEnabled == true
+    val canToggle = service.online && service.usageRecordingEnabled != null && !saving
+    val message = when {
+        service.health == ProxyHealthState.CONFIRMED_OFFLINE -> "反代未运行。启动后可查看用量记录。"
+        service.tavernRecordsAvailability == TavernRecordsAvailability.UNAUTHORIZED ->
+            "无法读取用量记录。请检查 Web 管理密码。"
+        service.tavernRecordsAvailability == TavernRecordsAvailability.UNSUPPORTED ->
+            "如需启用，请在「反代」页停止反代，再在「维护与修复」中点击「更新并重新编译修复」。"
+        service.tavernRecordsAvailability == TavernRecordsAvailability.UNAVAILABLE -> "暂无法读取用量记录"
+        records.isEmpty() -> "暂无用量记录"
+        else -> null
     }
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                text = "最近记录",
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "最近记录",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .toggleable(
+                            value = recordingEnabled,
+                            enabled = canToggle,
+                            role = Role.Switch,
+                            onValueChange = onSetUsageRecording
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "记录输入输出",
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Switch(checked = recordingEnabled, onCheckedChange = null, enabled = canToggle)
+                }
+            }
             Text(
-                text = "可选功能，按需启用。",
-                modifier = Modifier.fillMaxWidth(),
-                style = MaterialTheme.typography.bodySmall,
-                textAlign = TextAlign.Center
+                text = "可选功能，按需启用。开启后记录本机反代最近五次成功生成的用量。",
+                style = MaterialTheme.typography.bodySmall
             )
             TavernRecordRow(listOf("时间", "输入", "输出", "用时"), header = true)
             HorizontalDivider()
             if (message != null) {
                 Text(message, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            } else {
+            }
+            if (records.isNotEmpty()) {
                 val formatter = SimpleDateFormat("yyyy/MM/dd/HH:mm", Locale.ROOT)
                 records.forEach { record ->
                     TavernRecordRow(

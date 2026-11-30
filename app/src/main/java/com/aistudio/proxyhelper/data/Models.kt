@@ -169,6 +169,7 @@ data class TavernRequest(
 
 enum class TavernRecordsAvailability {
     UNAVAILABLE,
+    UNAUTHORIZED,
     UNSUPPORTED,
     AVAILABLE
 }
@@ -190,6 +191,7 @@ data class ServiceStatus(
     val accountsLoaded: Boolean = false,
     val modelsLoaded: Boolean = false,
     val tavernRecordsAvailability: TavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE,
+    val usageRecordingEnabled: Boolean? = null,
     val tavernRecentRequests: List<TavernRequest> = emptyList()
 ) {
     val online: Boolean get() = health == ProxyHealthState.ONLINE

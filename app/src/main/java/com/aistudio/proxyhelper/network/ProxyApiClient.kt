@@ -134,7 +134,9 @@ class ProxyApiClient {
                         .get()
                         .build()
                     probeClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful || resp.code == 401 && path == "/config") read(resp)
+                        val readAuthFailure = resp.code == 401 && path == "/config" ||
+                            (resp.code == 401 || resp.code == 403) && path == "/rotation"
+                        if (resp.isSuccessful || readAuthFailure) read(resp)
                         resp.isSuccessful || allowMissing && resp.code == 404
                     }
                 }.getOrDefault(false)
@@ -210,9 +212,14 @@ class ProxyApiClient {
 
             var rotationEnabled = false
             var tavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE
+            var usageRecordingEnabled: Boolean? = null
             var tavernRecentRequests = emptyList<TavernRequest>()
             val rotationByAccount = mutableMapOf<String, JSONObject>()
             readDetail("/rotation") { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    tavernRecordsAvailability = TavernRecordsAvailability.UNAUTHORIZED
+                    return@readDetail
+                }
                 val obj = JSONObject(resp.body?.string().orEmpty())
                 rotationEnabled = obj.optBoolean("enabled", false)
                 val accObj = obj.optJSONObject("accounts")
@@ -223,9 +230,7 @@ class ProxyApiClient {
                         accObj.optJSONObject(k)?.let { rotationByAccount[k] = it }
                     }
                 }
-                if (!obj.has("tavern_recent_requests")) {
-                    tavernRecordsAvailability = TavernRecordsAvailability.UNSUPPORTED
-                } else {
+                if (obj.has("tavern_recent_requests")) {
                     val records = obj.getJSONArray("tavern_recent_requests")
                     tavernRecentRequests = List(minOf(records.length(), 5)) { index ->
                         val record = records.getJSONObject(index)
@@ -236,7 +241,17 @@ class ProxyApiClient {
                             outputTokens = if (record.isNull("output_tokens")) null else record.getLong("output_tokens")
                         )
                     }
+                }
+                val supported = obj.opt("usage_recording_supported")
+                val enabled = obj.opt("usage_recording_enabled")
+                if (supported == true && enabled is Boolean && obj.has("tavern_recent_requests")) {
+                    usageRecordingEnabled = enabled
                     tavernRecordsAvailability = TavernRecordsAvailability.AVAILABLE
+                } else if (supported == false ||
+                    (obj.opt("enabled") is Boolean && !obj.has("usage_recording_supported") &&
+                        !obj.has("usage_recording_enabled"))
+                ) {
+                    tavernRecordsAvailability = TavernRecordsAvailability.UNSUPPORTED
                 }
             }
 
@@ -367,6 +382,7 @@ class ProxyApiClient {
                 activeAccountId = activeAccountId,
                 rotationEnabled = rotationEnabled,
                 tavernRecordsAvailability = tavernRecordsAvailability,
+                usageRecordingEnabled = usageRecordingEnabled,
                 tavernRecentRequests = tavernRecentRequests,
                 quotaPolicy = quotaPolicy,
                 apiKeys = apiKeys,
@@ -378,6 +394,25 @@ class ProxyApiClient {
                 },
                 lastCheckedAt = System.currentTimeMillis()
             )
+        }
+
+    suspend fun setUsageRecording(settings: ProxySettings, enabled: Boolean): Boolean? =
+        withContext(Dispatchers.IO) {
+            val url = "${settings.localBaseUrl}/config/usage-recording"
+            if (!isLoopbackUrl(url)) return@withContext null
+            val body = JSONObject().put("enabled", enabled).toString().toRequestBody(jsonMediaType)
+            val request = Request.Builder()
+                .url(url)
+                .applyWebAuth(settings)
+                .header("Accept", "application/json")
+                .put(body)
+                .build()
+            runCatching {
+                probeClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    JSONObject(response.body?.string().orEmpty()).opt("usage_recording_enabled") as? Boolean
+                }
+            }.getOrNull()
         }
 
     suspend fun importCookiesDirect(

@@ -162,7 +162,8 @@ object TermuxBridge {
     private const val MAINTAINED_BRANCH = "termux-server"
     private const val LEGACY_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
     private const val PREVIOUS_MAINTAINED_COMMIT = "c1d48a2e24c3927daa2b780675aabdb904fd347c"
-    private const val MAINTAINED_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
+    private const val TAVERN_RECORDS_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
+    private const val MAINTAINED_COMMIT = "5034250888096433a5074aeb030bb5129fd21dc8"
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -199,7 +200,8 @@ object TermuxBridge {
 
         val advancePinnedInstall =
             "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) && " +
-                "if [ \"\$_maintained_head\" = $PREVIOUS_MAINTAINED_COMMIT ] || " +
+                "if [ \"\$_maintained_head\" = $TAVERN_RECORDS_COMMIT ] || " +
+                "[ \"\$_maintained_head\" = $PREVIOUS_MAINTAINED_COMMIT ] || " +
                 "[ \"\$_maintained_head\" = $LEGACY_MAINTAINED_COMMIT ]; then " +
                 "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
                 "git -C \"\$repo\" diff --no-ext-diff --quiet -- && " +

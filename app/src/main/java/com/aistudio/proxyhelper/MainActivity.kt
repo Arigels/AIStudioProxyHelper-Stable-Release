@@ -658,6 +658,7 @@ private fun AIStudioProxyApp(
 
                     MainActivity.TAB_ACCOUNTS -> AccountsScreen(
                         uiState = uiState,
+                        onSetUsageRecording = viewModel::setUsageRecording,
                         onRefreshQuota = { viewModel.refreshQuotaDetection(showToast = true) },
                         onSetQuotaAccountsExpanded = viewModel::setQuotaAccountsExpanded,
                         onOpenConsole = {
