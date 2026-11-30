@@ -192,7 +192,10 @@ private fun TavernRecentRecords(service: ServiceStatus) {
     val records = service.tavernRecentRequests
     val message = when (service.tavernRecordsAvailability) {
         TavernRecordsAvailability.UNAVAILABLE -> "暂无法读取酒馆请求记录"
-        TavernRecordsAvailability.UNSUPPORTED -> "当前反代版本暂不支持查看酒馆请求记录"
+        TavernRecordsAvailability.UNSUPPORTED ->
+            "当前反代版本暂不支持酒馆记录。\n" +
+                "如需启用，请在「反代」页停止反代，再在「维护与修复」中点击「更新并重新编译修复」。\n" +
+                "等反代重新运行后，点击「复制酒馆地址」，填入酒馆 Google AI Studio 的反代地址。"
         TavernRecordsAvailability.AVAILABLE -> if (records.isEmpty()) "暂无酒馆请求记录" else null
     }
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -205,6 +208,12 @@ private fun TavernRecentRecords(service: ServiceStatus) {
                 modifier = Modifier.fillMaxWidth(),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "可选功能，按需启用。",
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.bodySmall,
                 textAlign = TextAlign.Center
             )
             TavernRecordRow(listOf("时间", "输入", "输出", "用时"), header = true)
