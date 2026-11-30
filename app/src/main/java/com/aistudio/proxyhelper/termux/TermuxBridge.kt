@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.DEFAULT_PROXY_REPO_URL
 import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.TermuxAction
@@ -558,7 +559,7 @@ object TermuxBridge {
 
     suspend fun runRuntimeCommand(
         context: Context,
-        script: String,
+        action: RuntimeAction,
         timeoutMillis: Long,
         operationId: String? = null
     ): TermuxRuntimeResult {
@@ -574,9 +575,19 @@ object TermuxBridge {
         val callback = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or mutable)
         TermuxResultReceiver.pending[requestId] = result
         try {
-            val command = if (operationId == null) script else
-                captureOutput(script, operationId = operationId, privateDiagnostics = true)
-            if (!dispatchCommand(context, command, background = true, callback = callback)) {
+            val dispatched = if (action == RuntimeAction.STATUS) {
+                dispatchCommand(
+                    context, SilentKeepaliveCommands.statusCommand(::shellQuote), background = true,
+                    callback = callback, readRuntimeStatus = true
+                )
+            } else {
+                val command = captureOutput(
+                    SilentKeepaliveCommands.command(action), operationId = requireNotNull(operationId),
+                    privateDiagnostics = true
+                )
+                dispatchCommand(context, command, background = true, callback = callback)
+            }
+            if (!dispatched) {
                 return TermuxRuntimeResult(accessUnavailable = true)
             }
             return withTimeoutOrNull(timeoutMillis) { result.await() } ?: TermuxRuntimeResult()
@@ -590,13 +601,17 @@ object TermuxBridge {
         context: Context,
         script: String,
         background: Boolean,
-        callback: PendingIntent? = null
+        callback: PendingIntent? = null,
+        readRuntimeStatus: Boolean = false
     ): Boolean {
         val intent = Intent(ACTION_RUN_COMMAND).apply {
             setClassName(TERMUX_PACKAGE, SERVICE_RUN_COMMAND)
             putExtra(EXTRA_COMMAND_PATH, TERMUX_BASH)
-            val arguments = if (callback == null) arrayOf("-lc", script)
-            else arrayOf("--noprofile", "--norc", "-c", script)
+            val arguments = when {
+                readRuntimeStatus -> arrayOf("--noprofile", "--norc", "-p", "-c", script)
+                callback == null -> arrayOf("-lc", script)
+                else -> arrayOf("--noprofile", "--norc", "-c", script)
+            }
             putExtra(EXTRA_ARGUMENTS, arguments)
             putExtra(EXTRA_WORKDIR, TERMUX_HOME)
             putExtra(EXTRA_BACKGROUND, background)

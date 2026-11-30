@@ -192,27 +192,22 @@ data class ImportResult(
 
 enum class RuntimeAction(val argument: String) {
     STATUS("status"),
-    INITIALIZE("initialize"),
-    WAKE_ON("wake-on"),
-    WAKE_OFF("wake-off"),
+    INSTALL_WAKE("install-wake"),
+    UNINSTALL_WAKE("uninstall-wake"),
     SILENT_ON("silent-on"),
     SILENT_OFF("silent-off"),
     INSTALL("install"),
-    RETRY_INSTALL("retry-install")
+    UNINSTALL("uninstall")
 }
 
 enum class RuntimePlayback { ON, OFF, UNKNOWN }
-enum class RuntimeInstall { NONE, PENDING, RUNNING, FAILED }
+enum class RuntimeInstall { ABSENT, INSTALLED, RUNNING, FAILED, REMOVE_PENDING }
 
 data class RuntimeReport(
-    val initialized: Boolean,
-    val wakeEnabled: Boolean?,
+    val wakeInstalled: Boolean,
     val silentEnabled: Boolean?,
-    val shellHookReady: Boolean,
     val playback: RuntimePlayback,
     val install: RuntimeInstall,
-    val wakeRequestSucceeded: Boolean?,
-    val operationFailed: Boolean,
     val installPhase: String? = null
 )
 

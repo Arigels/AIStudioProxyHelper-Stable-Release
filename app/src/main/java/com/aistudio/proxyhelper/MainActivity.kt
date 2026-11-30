@@ -287,14 +287,15 @@ private fun AIStudioProxyApp(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, selectedTab, viewModel) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && selectedTab == MainActivity.TAB_SETUP) {
-                viewModel.refreshRuntimeStatus()
+    if (selectedTab == MainActivity.TAB_SETUP) {
+        DisposableEffect(lifecycleOwner, viewModel) {
+            // Adding an observer to an already resumed owner also delivers ON_RESUME on tab entry.
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshRuntimeStatus()
             }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var showDisclaimer by remember { mutableStateOf(!prefs.disclaimerAccepted) }
     var showWizard by remember {

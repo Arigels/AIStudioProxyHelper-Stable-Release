@@ -153,21 +153,17 @@ fun SetupScreen(
             onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
         RecentOperationOutput(uiState, selectedOutputId) { selectedOutputId = it }
-        if (uiState.clientConnectionConfirmed) {
-            RuntimeRecommendationsCard(
-                report = uiState.runtimeReport,
-                action = uiState.runtimeAction,
-                feedback = uiState.runtimeFeedback,
-                outputId = uiState.operations.firstOrNull { it.id == uiState.runtimeOutputId && it.failed }?.id,
-                installFailure = uiState.runtimeInstallFailure,
-                installOutputId = uiState.operations.firstOrNull {
-                    it.id == uiState.runtimeInstallFailure?.outputId && it.failed
-                }?.id,
-                onViewOutput = { selectedOutputId = it },
-                onAction = onRuntimeAction,
-                onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
-            )
-        }
+        RuntimeRecommendationsCard(
+            report = uiState.runtimeReport,
+            action = uiState.runtimeAction,
+            queryFailed = uiState.runtimeQueryFailed,
+            feedback = uiState.runtimeFeedback,
+            failedAction = uiState.runtimeFailedAction,
+            outputId = uiState.operations.firstOrNull { it.id == uiState.runtimeOutputId && it.failed }?.id,
+            onViewOutput = { selectedOutputId = it },
+            onAction = onRuntimeAction,
+            onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
+        )
 
         // 2. 上线后的下一步引导
         NextStepsCard(
@@ -1311,16 +1307,16 @@ private fun NextStepsCard(
 private fun RuntimeRecommendationsCard(
     report: RuntimeReport?,
     action: RuntimeAction?,
+    queryFailed: Boolean,
     feedback: String?,
+    failedAction: RuntimeAction?,
     outputId: String?,
-    installFailure: RuntimeInstallFailure?,
-    installOutputId: String?,
     onViewOutput: (String) -> Unit,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
     val typography = MaterialTheme.typography
-    val checking = action != null
+    val canOperate = action == null
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
@@ -1329,93 +1325,93 @@ private fun RuntimeRecommendationsCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("后台运行建议", style = typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text("按需设置以下选项，减少 Termux 在后台被挂起的情况。", style = typography.bodyMedium)
+            Text("Termux保活建议", style = typography.titleLarge, fontWeight = FontWeight.Bold)
             HorizontalDivider()
-            Text("锁后台", style = typography.titleSmall)
-            Text("打开手机的最近任务，在 Termux 卡片菜单中选择「锁定」。部分手机没有此选项。", style = typography.bodySmall)
+            Text("锁后台", style = typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("打开最近任务，在 Termux 卡片菜单中选择『锁定』。部分手机没有此选项。", style = typography.bodyMedium)
+            HorizontalDivider()
+            Text("电池设置", style = typography.titleMedium)
+            Text("在 Termux 的应用信息中打开电池设置，选择『无限制』或允许后台活动。", style = typography.bodyMedium)
             OutlinedButton(onClick = onOpenBatterySettings) {
                 Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("电池无限制")
-            }
-            Text("在 Termux 的应用信息中打开电池设置，选择「无限制」或允许后台活动。", style = typography.bodySmall)
-            HorizontalDivider()
-            Text("唤醒锁", style = typography.titleSmall)
-            Text("默认随 Termux 启动，可能增加耗电。关闭会释放 Termux 共用的唤醒锁。", style = typography.bodySmall)
-            report?.wakeEnabled?.let { enabled ->
-                Text(if (enabled) "自动启动已开启" else "自动启动已关闭", style = typography.bodySmall)
-                OutlinedButton(
-                    onClick = { onAction(if (enabled) RuntimeAction.WAKE_OFF else RuntimeAction.WAKE_ON) },
-                    enabled = !checking
-                ) { Text(if (enabled) "关闭唤醒锁" else "重新开启唤醒锁") }
+                Text("打开电池设置")
             }
             HorizontalDivider()
-            Text("静音保活", style = typography.titleSmall)
-            Text("默认随 Termux 启动，由 Termux 循环播放静音音轨，可能增加耗电。", style = typography.bodySmall)
-            val playbackText = when (if (checking) null else report?.playback) {
-                RuntimePlayback.ON -> "当前运行中"
-                RuntimePlayback.OFF -> "当前未运行"
-                else -> "当前运行状态待确认"
-            }
-            Text(playbackText, style = typography.bodySmall)
-            report?.silentEnabled?.let { enabled ->
-                Text(if (enabled) "自动启动已开启" else "自动启动已关闭", style = typography.bodySmall)
-                OutlinedButton(
-                    onClick = { onAction(if (enabled) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
-                    enabled = !checking
-                ) { Text(if (enabled) "关闭静音保活" else "开启静音保活") }
-            }
-            val progress = when {
-                action == RuntimeAction.SILENT_OFF -> "正在关闭静音保活…"
-                report?.install == RuntimeInstall.RUNNING -> "正在安装静音播放器…"
-                checking -> "正在检查 Termux 外部调用…"
-                else -> null
-            }
-            if (progress != null) Text(progress, style = typography.bodySmall)
-            if (report?.silentEnabled == true && (report.install == RuntimeInstall.FAILED || installFailure != null)) {
-                if (report.install == RuntimeInstall.FAILED && installOutputId == null) {
-                    Text("静音播放器安装失败，请点击「重试安装」。", style = typography.bodySmall)
-                } else if (report.install == RuntimeInstall.FAILED || installFailure?.commandFailed == true) {
-                    Text(RUNTIME_INSTALL_FAILED, style = typography.bodySmall)
-                }
-                installFailure?.detail?.let { Text(it, style = typography.bodySmall) }
-                if (installOutputId != null) {
-                    TextButton(onClick = { onViewOutput(installOutputId) }) { Text("查看本次输出") }
+            Text("唤醒锁", style = typography.titleMedium)
+            Text(
+                "在手机「设置 → 通知 → 应用通知 → Termux」中允许通知。运行 Termux 后，下拉并展开 Termux 通知，点击『Acquire wakelock』开启或『Release wakelock』关闭。按钮名称以手机显示为准。",
+                style = typography.bodyMedium
+            )
+            Text(
+                "安装后，启动 Termux 或反代时会自动申请唤醒锁。卸载只取消自动申请。需要释放当前锁时，请在 Termux 通知栏关闭。",
+                style = typography.bodyMedium
+            )
+            report?.wakeInstalled?.let { installed ->
+                val removeWake = installed || failedAction == RuntimeAction.UNINSTALL_WAKE
+                OutlinedButton(onClick = {
+                    onAction(if (removeWake) RuntimeAction.UNINSTALL_WAKE else RuntimeAction.INSTALL_WAKE)
+                }, enabled = canOperate) {
+                    Text(if (removeWake) "卸载唤醒锁" else "安装唤醒锁")
                 }
             }
-            when (report?.install) {
-                RuntimeInstall.PENDING -> if (report?.silentEnabled == true) {
-                    OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = !checking) {
-                        Text("安装静音播放器")
+            HorizontalDivider()
+            val install = report?.install
+            val stateText = when {
+                action == RuntimeAction.UNINSTALL -> "正在卸载"
+                action == RuntimeAction.INSTALL || install == RuntimeInstall.RUNNING -> "正在安装"
+                report == null && !queryFailed -> "正在检测…"
+                report?.playback == RuntimePlayback.ON -> "正在播放"
+                report?.playback == RuntimePlayback.UNKNOWN -> "暂无法确认播放状态"
+                install == RuntimeInstall.ABSENT || install == RuntimeInstall.FAILED -> "未安装"
+                report?.playback == RuntimePlayback.OFF -> "未播放"
+                else -> "暂无法确认播放状态"
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("静音保活", style = typography.titleMedium)
+                Text(stateText, style = typography.bodyMedium)
+            }
+            when (install) {
+                RuntimeInstall.INSTALLED, RuntimeInstall.REMOVE_PENDING -> {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
+                        Text("卸载静音保活")
                     }
                 }
-                RuntimeInstall.FAILED -> if (report?.silentEnabled == true) {
-                    OutlinedButton(onClick = { onAction(RuntimeAction.RETRY_INSTALL) }, enabled = !checking) {
-                        Text("重试安装")
+                RuntimeInstall.ABSENT, RuntimeInstall.FAILED -> {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = canOperate) {
+                        Text(if (failedAction == RuntimeAction.INSTALL || install == RuntimeInstall.FAILED) "重试安装" else "安装静音保活")
                     }
                 }
                 else -> Unit
             }
-            if (report != null && !report.shellHookReady && report.initialized) {
-                Text(
-                    "无法为新开的 Termux 会话设置自动启动。从「反代」页启动反代时仍会按保存的选择执行。",
-                    style = typography.bodySmall
-                )
+            if (install == RuntimeInstall.INSTALLED && report?.silentEnabled != null) {
+                val enabled = report.silentEnabled
+                Text(if (enabled) "自动播放已开启" else "自动播放已关闭", style = typography.bodyMedium)
+                val stop = enabled || (failedAction == RuntimeAction.SILENT_OFF && report.playback != RuntimePlayback.OFF)
+                OutlinedButton(
+                    onClick = { onAction(if (stop) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
+                    enabled = canOperate
+                ) {
+                    Text(if (stop) "关闭静音保活" else "开启静音保活")
+                }
             }
-            if (feedback != null) Text(feedback, style = typography.bodySmall)
+            val message = feedback ?: when (install) {
+                RuntimeInstall.FAILED -> runtimeInstallFailureMessage(report?.installPhase)
+                RuntimeInstall.REMOVE_PENDING -> "静音保活未能完全卸载。请确认 Termux 已授权，再重试卸载。"
+                else -> null
+            }
+            if (message != null) Text(message, style = typography.bodyMedium)
             if (outputId != null) {
                 TextButton(onClick = { onViewOutput(outputId) }) { Text("查看本次输出") }
             }
-            if (report == null || !report.initialized || report.install == RuntimeInstall.RUNNING ||
-                report.playback == RuntimePlayback.UNKNOWN || feedback != null
-            ) {
-                TextButton(
-                    onClick = {
-                        onAction(if (report?.initialized == false) RuntimeAction.INITIALIZE else RuntimeAction.STATUS)
-                    },
-                    enabled = !checking
-                ) { Text(if (report?.initialized == false) "重试设置后台运行" else "查看执行结果") }
+            if (queryFailed) {
+                Text("暂无法确认保活状态。请检查 Termux 授权，然后返回此页。", style = typography.bodyMedium)
+            }
+            if (queryFailed || install == RuntimeInstall.RUNNING || report?.playback == RuntimePlayback.UNKNOWN) {
+                TextButton(onClick = { onAction(RuntimeAction.STATUS) }, enabled = canOperate) { Text("重新检测") }
             }
         }
     }

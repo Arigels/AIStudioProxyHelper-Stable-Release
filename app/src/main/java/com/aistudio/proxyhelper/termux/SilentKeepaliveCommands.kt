@@ -13,15 +13,13 @@ internal object SilentKeepaliveCommands {
         "nohup $PYTHON $SCRIPT auto </dev/null >/dev/null 2>&1 & fi"
 
     fun command(action: RuntimeAction): String {
-        val invocation = "exec $PYTHON $SCRIPT ${action.argument}"
-        val missing = """printf '%s\n' '{"runtime":1,"initialized":false}'"""
-        val check = if (action == RuntimeAction.STATUS) "if [ ! -f $SCRIPT ]; then $missing; exit; fi; " else ""
-        return check + """
+        require(action != RuntimeAction.STATUS)
+        return """
             set -e
             umask 077
             runtime_dir="${'$'}HOME/.asph-runtime"
-            [ ! -L "${'$'}runtime_dir" ]
-            if ! grep -qx '# asph-runtime sox-pcm16' $SCRIPT 2>/dev/null; then
+            [ ! -L "${'$'}runtime_dir" ] && [ ! -L $SCRIPT ] || exit 1
+            if ! grep -qx '# asph-runtime B04' $SCRIPT 2>/dev/null; then
                 mkdir -p "${'$'}runtime_dir"
                 chmod 700 "${'$'}runtime_dir"
                 tmp=${'$'}(mktemp "${'$'}runtime_dir/.runtime.XXXXXX")
@@ -30,38 +28,42 @@ internal object SilentKeepaliveCommands {
         """.trimIndent() + "\n$runtimeScript\nASPH_RUNTIME_SCRIPT\n" + """
                 mv -fT -- "${'$'}tmp" $SCRIPT
             fi
-            $invocation
+            exec $PYTHON $SCRIPT ${action.argument}
         """.trimIndent()
     }
+
+    fun statusCommand(quote: (String) -> String): String {
+        val missing = """printf '%s\n' '{"runtime":1,"wakeInstalled":false,"playback":"off","install":"absent"}'"""
+        return "if [ ! -e \"\$HOME/.asph-runtime\" ] && [ ! -L \"\$HOME/.asph-runtime\" ]; then " +
+            "$missing; else exec $PYTHON -I -S -B -c ${quote(runtimeScript)} status; fi"
+    }
+
     fun parseReport(output: String): RuntimeReport? = runCatching {
         val json = JSONObject(output.trim())
         require(json.getInt("runtime") == 1)
-        val initialized = json.getBoolean("initialized")
         RuntimeReport(
-            initialized = initialized,
-            wakeEnabled = if (initialized) json.getBoolean("wakeEnabled") else null,
-            silentEnabled = if (initialized) json.getBoolean("silentEnabled") else null,
-            shellHookReady = json.optBoolean("shellHookReady"),
-            playback = when (json.optString("playback")) {
+            wakeInstalled = json.getBoolean("wakeInstalled"),
+            silentEnabled = if (json.isNull("silentEnabled")) null else json.getBoolean("silentEnabled"),
+            playback = when (json.getString("playback")) {
                 "on" -> RuntimePlayback.ON
                 "off" -> RuntimePlayback.OFF
-                else -> RuntimePlayback.UNKNOWN
+                "unknown" -> RuntimePlayback.UNKNOWN
+                else -> error("Unrecognized playback state")
             },
-            install = when (json.optString("install")) {
-                "pending" -> RuntimeInstall.PENDING
+            install = when (json.getString("install")) {
+                "absent" -> RuntimeInstall.ABSENT
+                "installed" -> RuntimeInstall.INSTALLED
                 "running" -> RuntimeInstall.RUNNING
                 "failed" -> RuntimeInstall.FAILED
-                else -> RuntimeInstall.NONE
+                "remove-pending" -> RuntimeInstall.REMOVE_PENDING
+                else -> error("Unrecognized installation state")
             },
-            wakeRequestSucceeded = if (json.isNull("wakeRequestSucceeded")) null
-            else json.getBoolean("wakeRequestSucceeded"),
-            operationFailed = json.optBoolean("operationFailed"),
-            installPhase = json.optString("installPhase").takeIf { it.isNotBlank() }
+            installPhase = if (json.isNull("installPhase")) null else json.getString("installPhase")
         )
     }.getOrNull()
 
     private val runtimeScript = """
-        # asph-runtime sox-pcm16
+        # asph-runtime B04
         import contextlib
         import errno
         import fcntl
@@ -80,7 +82,8 @@ internal object SilentKeepaliveCommands {
         from pathlib import Path
 
         home = Path.home()
-        root = Path(__file__).parent
+        root = home / ".asph-runtime"
+        script_path = root / "runtime.py"
         prefix = Path(os.environ["PREFIX"])
         bash = prefix / "bin/bash"
         config_path = root / "settings.json"
@@ -88,7 +91,6 @@ internal object SilentKeepaliveCommands {
         audio_path = root / "silent.wav"
         socket_path = root / "mpv.sock"
         install_path = root / "install"
-        wake_path = root / "wake-requested"
         loop_path = root / "play-loop.json"
         playback_failed = root / "playback-failed"
 
@@ -103,7 +105,6 @@ internal object SilentKeepaliveCommands {
         )
         profiles = tuple(home / name for name in (".bash_profile", ".bash_login", ".profile"))
         startup_files = (*profiles, home / ".bashrc")
-        os.umask(0o077)
 
         def atomic_write(path, data, mode=0o600, expected=None):
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
@@ -123,21 +124,37 @@ internal object SilentKeepaliveCommands {
             atomic_write(path, json.dumps(data).encode())
 
         def read_config():
-            try:
-                settings = json.loads(config_path.read_bytes())
-            except FileNotFoundError:
-                return None
-            if not isinstance(settings, dict) or any(type(settings.get(key)) is not bool for key in ("wake", "silent")):
+            snapshot = file_snapshot(config_path)
+            if snapshot[0] is None:
+                return {}
+            settings = json.loads(snapshot[3])
+            if not isinstance(settings, dict) or any(
+                key in settings and type(settings[key]) is not bool
+                for key in ("wake", "silent", "uninstalling")
+            ):
                 raise ValueError("Invalid runtime choices")
             return settings
 
         @contextlib.contextmanager
-        def lock(name, wait=0):
-            with (root / name).open("ab") as fd:
+        def lock(name, wait=0, read_only=False):
+            path = root / name
+            flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+            try:
+                handle = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            except FileNotFoundError:
+                if not read_only:
+                    raise
+                yield True
+                return
+            with os.fdopen(handle, "rb") as fd:
+                info = os.fstat(fd.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise OSError("Unsupported runtime lock")
                 deadline = time.monotonic() + wait
+                mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
                 while True:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
                         if time.monotonic() >= deadline:
@@ -160,16 +177,17 @@ internal object SilentKeepaliveCommands {
         def effective_profile():
             return next((path for path in profiles if path.is_file() and os.access(path, os.R_OK)), profiles[-1])
 
-        def edit_hook(path):
+        def edit_hook(path, install):
             snapshot = file_snapshot(path)
             contents = snapshot[3]
-            if hook in contents and contents.count(hook_begin) == contents.count(hook_end) == 1:
+            owned = hook in contents and contents.count(hook_begin) == contents.count(hook_end) == 1
+            if install == owned:
                 return
-            if hook_begin in contents or hook_end in contents:
+            if install and (hook_begin in contents or hook_end in contents):
                 raise OSError("Managed Bash block has been modified")
             if snapshot[0] is not None and not os.access(path, os.W_OK):
                 raise OSError("Startup file is read-only")
-            new_contents = hook + contents
+            new_contents = hook + contents if install else contents.replace(hook, b"", 1)
             if subprocess.run([bash, "--noprofile", "--norc", "-n"], input=new_contents,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).returncode:
                 raise OSError("Bash startup file failed syntax check")
@@ -184,37 +202,45 @@ internal object SilentKeepaliveCommands {
 
         def hook_installed():
             try:
-                return bash_session_supported() and all(
-                    hook in file_snapshot(path)[3] for path in (effective_profile(), startup_files[-1])
-                )
+                if not bash_session_supported():
+                    return False
+                for path in (effective_profile(), startup_files[-1]):
+                    contents = file_snapshot(path)[3]
+                    if hook not in contents or contents.count(hook_begin) != 1 or contents.count(hook_end) != 1:
+                        return False
+                return True
             except (OSError, RuntimeError):
                 return False
 
         def register_hook():
             if not bash_session_supported():
-                return
+                raise OSError("Termux does not use Bash")
             for path in (effective_profile(), startup_files[-1]):
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    edit_hook(path)
+                edit_hook(path, install=True)
+            if not hook_installed():
+                raise OSError("Managed Bash startup was not verified")
 
+        def remove_unused_hook(settings):
+            if not settings.get("wake") and "silent" not in settings:
+                for path in startup_files:
+                    # Skip files that cannot be established as owned regular files.
+                    try:
+                        file_snapshot(path)
+                    except OSError:
+                        continue
+                    edit_hook(path, install=False)
 
-        def request_wake(enabled):
-            command = "termux-wake-lock" if enabled else "termux-wake-unlock"
-            try:
-                success = subprocess.run([prefix / "bin" / command], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         timeout=2).returncode == 0
-                if success and enabled:
-                    atomic_write(wake_path, b"requested\n")
-                elif success:
-                    wake_path.unlink(missing_ok=True)
-                return success
-            except (OSError, subprocess.TimeoutExpired):
-                return False
+        def request_wake():
+            subprocess.run([prefix / "bin/termux-wake-lock"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=True)
 
         def valid_audio(path):
             try:
-                with path.open("rb") as wav:
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as wav:
+                    info = os.fstat(wav.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                        return False
                     header = wav.read(12)
                     if len(header) != 12 or header[:4] != b"RIFF" or header[8:] != b"WAVE":
                         return False
@@ -263,12 +289,16 @@ internal object SilentKeepaliveCommands {
             finally:
                 tmp.unlink(missing_ok=True)
 
-        def process_start(pid):
+        def process_info(pid):
             try:
                 fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                return None if fields[0] == "Z" else fields[19]
+                return None if fields[0] == "Z" else (fields[19], int(fields[1]))
             except FileNotFoundError:
                 return None
+
+        def process_start(pid):
+            info = process_info(pid)
+            return info[0] if info else None
 
         @contextlib.contextmanager
         def player_connection(instance):
@@ -291,11 +321,15 @@ internal object SilentKeepaliveCommands {
                     return reply.get("data") if reply.get("error") == "success" else None
             raise TimeoutError("mpv IPC reply timed out")
 
+        def owned_socket():
+            info = socket_path.lstat()
+            return stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid()
+
         def confirm_stopped(instance):
             if process_start(instance["pid"]) == instance["start"]:
                 return False
             if os.path.lexists(socket_path):
-                if not stat.S_ISSOCK(socket_path.lstat().st_mode):
+                if not owned_socket():
                     return False
                 with socket.socket(socket.AF_UNIX) as conn:
                     conn.settimeout(0.4)
@@ -313,12 +347,14 @@ internal object SilentKeepaliveCommands {
             try:
                 if not instance_path.exists():
                     return "unknown" if os.path.lexists(socket_path) else "off"
-                instance = json.loads(instance_path.read_bytes())
+                instance = json.loads(file_snapshot(instance_path)[3])
                 if (not isinstance(instance, dict) or type(instance.get("pid")) is not int or
                     instance["pid"] <= 0 or not isinstance(instance.get("start"), str)):
                     return "unknown"
                 if confirm_stopped(instance):
                     return "off"
+                if not owned_socket():
+                    return "unknown"
                 with player_connection(instance) as (conn, reader):
                     if property_value(conn, reader, "path") != os.fspath(audio_path):
                         return "unknown"
@@ -331,35 +367,81 @@ internal object SilentKeepaliveCommands {
                 pass
             return "unknown"
 
-        def loop_pid():
+        def loop_identity():
             try:
-                instance = json.loads(loop_path.read_bytes())
+                instance = json.loads(file_snapshot(loop_path)[3])
                 pid = instance["pid"]
-                if type(pid) is not int or pid <= 0 or process_start(pid) != instance["start"]:
+                started = instance["start"]
+                if type(pid) is not int or pid <= 0 or not isinstance(started, str) or process_start(pid) != started:
                     return None
                 args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                return pid if args[1:] == [os.fsencode(__file__), b"play-loop", b""] else None
-            except (OSError, ValueError, KeyError, TypeError):
-                return None
+                if args == [os.fsencode(prefix / "bin/python"), os.fsencode(script_path), b"play-loop", b""]:
+                    return instance
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                pass
+            return None
 
-        def playback(stop=False):
-            if playback_failed.exists() and not stop:
-                return "off"
-            with lock("playback.lock") as available:
-                if available is not None:
-                    return "off"
-            pid = loop_pid()
-            if pid is None:
-                return "unknown"
-            if not stop:
-                return "on"
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-            with lock("playback.lock", wait=4) as available:
-                return "off" if available is not None else "unknown"
+        def player_state(loop):
+            pid, started = loop["pid"], loop["start"]
+            try:
+                child = loop.get("child")
+                expected_start = loop.get("childStart")
+                if "child" not in loop:
+                    # v2.22 records the loop only. Read its actual child without migrating.
+                    children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                    if not children:
+                        return "gap"
+                    if len(children) != 1:
+                        return "unknown"
+                    child = int(children[0])
+                elif child is None:
+                    return "gap"
+                if type(child) is not int or child <= 0:
+                    return "unknown"
+                info = process_info(child)
+                if info is None:
+                    return "gap"
+                if info[1] != pid or (expected_start is not None and info[0] != expected_start):
+                    return "unknown"
+                proc = Path(f"/proc/{child}")
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                player = prefix / "bin/play-audio"
+                expected = [os.fsencode(player), os.fsencode(audio_path), b""]
+                if args != expected or proc.stat().st_uid != os.getuid():
+                    return "unknown"
+                if not os.path.samestat((proc / "exe").stat(), player.stat()):
+                    return "unknown"
+                if process_info(child) == info and process_start(pid) == started:
+                    return "on"
+            except FileNotFoundError:
+                return "gap"
+            except (OSError, ValueError, IndexError):
+                pass
+            return "unknown"
+
+        def playback(stop=False, read_only=False):
+            for attempt in range(7):
+                with lock("playback.lock", read_only=read_only) as available:
+                    if available is not None:
+                        return "unknown" if any(os.path.lexists(path) for path in (instance_path, socket_path)) else "off"
+                loop = loop_identity()
+                if loop is not None:
+                    state = player_state(loop)
+                    if not stop and state == "on":
+                        return "on" if valid_audio(audio_path) else "unknown"
+                    if stop and state in ("on", "gap"):
+                        pid, started = loop["pid"], loop["start"]
+                        with contextlib.suppress(ProcessLookupError):
+                            if process_start(pid) == started:
+                                os.kill(pid, signal.SIGTERM)
+                        with lock("playback.lock", wait=4) as available:
+                            return "off" if available is not None else "unknown"
+                if attempt < 6:
+                    time.sleep(0.075)
+            return "unknown"
 
         def play_loop():
-            with lock("playback.lock") as available:
+            with lock("playback.lock", wait=1) as available:
                 if available is None:
                     return
                 stopping = False
@@ -370,7 +452,10 @@ internal object SilentKeepaliveCommands {
 
                 signal.signal(signal.SIGTERM, stop)
                 try:
-                    while not stopping and (read_config() or {}).get("silent"):
+                    pid = os.getpid()
+                    instance = {"pid": pid, "start": process_start(pid), "child": None}
+                    write_json(loop_path, instance)
+                    while not stopping and read_config().get("silent"):
                         started = time.monotonic()
                         with tempfile.TemporaryFile(dir=root) as diagnostic:
                             with subprocess.Popen(
@@ -378,16 +463,19 @@ internal object SilentKeepaliveCommands {
                                 stdout=diagnostic, stderr=subprocess.STDOUT,
                                 pass_fds=(available.fileno(),)
                             ) as child:
-                                write_json(loop_path, {"pid": os.getpid(), "start": process_start(os.getpid())})
-                                while not stopping and child.poll() is None:
-                                    time.sleep(0.1)
-                                if stopping and child.poll() is None:
-                                    child.terminate()
-                                    try:
-                                        child.wait(timeout=2)
-                                    except subprocess.TimeoutExpired:
-                                        child.kill()
-                                        child.wait()
+                                try:
+                                    instance.update(child=child.pid, childStart=process_start(child.pid))
+                                    write_json(loop_path, instance)
+                                    while not stopping and child.poll() is None:
+                                        time.sleep(0.1)
+                                finally:
+                                    if child.poll() is None:
+                                        child.terminate()
+                                        try:
+                                            child.wait(timeout=2)
+                                        except subprocess.TimeoutExpired:
+                                            child.kill()
+                                            child.wait()
                                 if not stopping and (child.returncode or time.monotonic() - started < 1):
                                     diagnostic.seek(max(0, diagnostic.tell() - 8192))
                                     atomic_write(playback_failed, diagnostic.read() or b"play-audio failed\n")
@@ -399,10 +487,10 @@ internal object SilentKeepaliveCommands {
 
         def start_player():
             state = playback()
-            if state != "off" or not ready() or playback_failed.exists():
+            if state != "off" or not ready() or os.path.lexists(playback_failed):
                 return state
             child = subprocess.Popen(
-                [prefix / "bin/python", __file__, "play-loop"], stdin=subprocess.DEVNULL,
+                [prefix / "bin/python", script_path, "play-loop"], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
             )
             deadline = time.monotonic() + 1.5
@@ -413,18 +501,18 @@ internal object SilentKeepaliveCommands {
                     observed = observed or time.monotonic()
                     if time.monotonic() - observed >= 0.35:
                         return state
+                else:
+                    observed = None
                 time.sleep(0.05)
-            if playback_failed.exists():
-                sys.stderr.buffer.write(playback_failed.read_bytes()[-8192:])
             return playback()
 
-        def install_status():
-            with lock("install.lock") as available:
-                if available is None:
-                    return "running"
-            if install_path.exists() or playback_failed.exists():
-                return "failed"
-            return "none" if ready() else "pending"
+        def resume_player():
+            if start_player() == "on":
+                return True
+            print("Installed player could not resume playback", file=sys.stderr)
+            if os.path.lexists(playback_failed):
+                sys.stderr.buffer.write(file_snapshot(playback_failed)[3][-8192:])
+            return False
 
         def apt_guard():
             # APT calls this within the package transaction, before changing installed versions.
@@ -461,7 +549,7 @@ internal object SilentKeepaliveCommands {
                 if manager.returncode:
                     return manager.returncode
             interpreter = os.fspath(prefix / "bin/python")
-            guard = shlex.join([interpreter, os.fspath(Path(__file__)), "apt-guard"])
+            guard = shlex.join([interpreter, os.fspath(script_path), "apt-guard"])
             with tempfile.NamedTemporaryFile(mode="w", dir=root) as apt_config:
                 apt_config.write('Acquire::http::Timeout "15"; Acquire::https::Timeout "15"; Acquire::Retries "0";\n')
                 apt_config.flush()
@@ -480,127 +568,178 @@ internal object SilentKeepaliveCommands {
                         return result.returncode
             return 0
 
-        def install_player():
-            with lock("install.lock") as installer:
-                if installer is None:
-                    raise OSError("Install lock unavailable")
-                with lock("runtime.lock", wait=8) as control:
-                    if control is None:
-                        raise OSError("Runtime lock unavailable")
-                    if not (read_config() or {}).get("silent"):
-                        return 0
-                    atomic_write(install_path, b"migration")
-                    if not migrate_legacy():
-                        return 1
-                if not ready():
-                    if not tools_ready():
-                        code = pkg_install(installer.fileno())
-                        if code:
-                            return code
-                    if not valid_audio(audio_path):
-                        atomic_write(install_path, b"audio")
-                        code = make_audio()
-                        if code:
-                            return code
-                with lock("runtime.lock", wait=8) as control:
-                    if control is None:
-                        raise OSError("Runtime lock unavailable")
-                    install_path.unlink(missing_ok=True)
-                    playback_failed.unlink(missing_ok=True)
-                    if (read_config() or {}).get("silent") and start_player() != "on":
-                        atomic_write(install_path, b"playback")
-                        return 1
-                    return 0
-
         def migrate_legacy():
-            if legacy_playback() == "off":
-                return True
-            print("Legacy App player stop failed", file=sys.stderr)
-            return False
+            if legacy_playback() != "off":
+                raise OSError("Legacy App player stop failed")
 
-        def install_phase():
-            try:
-                return install_path.read_text()
-            except FileNotFoundError:
-                return "playback" if playback_failed.exists() else None
-
-        def runtime_report(settings, state, wake=None, failed=False):
-            return {"runtime": 1, "initialized": settings is not None, "wakeEnabled": settings["wake"] if settings else None,
-                    "silentEnabled": settings["silent"] if settings else None, "shellHookReady": hook_installed(),
-                    "playback": state, "install": install_status() if settings else "none",
-                    "wakeRequestSucceeded": wake, "operationFailed": failed,
-                    "installPhase": install_phase()}
-
-        def run(action):
-            if action in ("install", "retry-install"):
-                try:
-                    code = install_player()
-                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                    print(f"Runtime install failed: {error}", file=sys.stderr)
-                    code = 1
-                return runtime_report(read_config(), playback(), failed=bool(code)), code
+        def install_player(installer):
+            with lock("runtime.lock", wait=8) as control:
+                if control is None:
+                    raise OSError("Runtime lock unavailable")
+                if read_config().get("uninstalling"):
+                    raise OSError("Pending uninstall must be completed")
+                atomic_write(install_path, b"migration")
+                migrate_legacy()
+                if not valid_audio(audio_path) and playback(stop=True) != "off":
+                    raise OSError("App player stop could not be verified")
+            if not tools_ready():
+                code = pkg_install(installer.fileno())
+                if code:
+                    return code
+            if not valid_audio(audio_path):
+                verify_player_file(audio_path)
+                atomic_write(install_path, b"audio")
+                code = make_audio()
+                if code:
+                    return code
+            if not ready():
+                raise OSError("Installed audio and tools could not be verified")
             with lock("runtime.lock", wait=8) as control:
                 if control is None:
                     raise OSError("Runtime lock unavailable")
                 settings = read_config()
-                wake = None
-                state = None
-                if action == "initialize":
-                    if settings is None:
-                        settings = {"wake": True, "silent": True}
-                        write_json(config_path, settings)
+                atomic_write(install_path, b"startup")
+                register_hook()
+                settings.setdefault("silent", False)
+                write_json(config_path, settings)
+                install_path.unlink(missing_ok=True)
+                playback_failed.unlink(missing_ok=True)
+                if settings["silent"]:
+                    resume_player()
+            return 0
+
+        def verify_player_file(path):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise OSError("Unsupported App player file")
+
+        def uninstall_player(settings):
+            settings.update(silent=False, uninstalling=True)
+            write_json(config_path, settings)
+            migrate_legacy()
+            if playback(stop=True) != "off":
+                raise OSError("App player stop could not be verified")
+            paths = (audio_path, install_path, loop_path, playback_failed)
+            for path in paths:
+                # Reject linked or foreign files before removing files from the runtime directory.
+                verify_player_file(path)
+            for path in paths:
+                path.unlink(missing_ok=True)
+            settings.pop("silent")
+            remove_unused_hook(settings)
+            settings.pop("uninstalling")
+            write_json(config_path, settings)
+
+        def runtime_report(settings, installing=False):
+            if settings.get("uninstalling"):
+                install = "remove-pending"
+            elif installing:
+                install = "running"
+            elif os.path.lexists(install_path):
+                install = "failed"
+            elif "silent" in settings and ready():
+                install = "installed"
+            else:
+                install = "absent"
+            phase = None
+            if os.path.lexists(install_path):
+                phase = file_snapshot(install_path)[3].decode() or None
+            return {"runtime": 1, "wakeInstalled": bool(settings.get("wake") and hook_installed()),
+                    "silentEnabled": settings.get("silent"), "playback": playback(read_only=True),
+                    "install": install, "installPhase": phase}
+
+        def runtime_state():
+            with lock("install.lock", read_only=True) as available:
+                installing = available is None
+            return runtime_report(read_config(), installing=installing)
+
+        def run(action):
+            if action in ("install", "uninstall"):
+                # The order is install lock, then control lock. Startup probes without waiting.
+                with lock("install.lock", wait=8) as installer:
+                    if installer is None:
+                        raise OSError("Install lock unavailable")
+                    if action == "install":
+                        return install_player(installer)
+                    with lock("runtime.lock", wait=8) as control:
+                        if control is None:
+                            raise OSError("Runtime lock unavailable")
+                        uninstall_player(read_config())
+                    return 0
+            with lock("runtime.lock", wait=8) as control:
+                if control is None:
+                    raise OSError("Runtime lock unavailable")
+                settings = read_config()
+                if action == "install-wake":
                     register_hook()
-                if settings is None:
-                    return runtime_report(None, "unknown"), 0
-                if action in ("auto", "initialize") and settings["wake"]:
-                    wake = request_wake(True)
-                if action in ("wake-on", "wake-off"):
-                    settings["wake"] = action == "wake-on"
+                    settings["wake"] = True
                     write_json(config_path, settings)
-                    wake = request_wake(settings["wake"])
+                if action == "uninstall-wake":
+                    settings.pop("wake", None)
+                    write_json(config_path, settings)
+                    remove_unused_hook(settings)
+                if action == "auto" and settings.get("wake"):
+                    try:
+                        request_wake()
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f"Wake request failed: {error}", file=sys.stderr)
                 if action in ("silent-on", "silent-off"):
-                    settings["silent"] = action == "silent-on"
+                    if settings.get("uninstalling") or "silent" not in settings:
+                        raise OSError("App player is not installed")
+                    enabled = action == "silent-on"
+                    if enabled and not ready():
+                        raise OSError("Installed audio or tools are unavailable")
+                    settings["silent"] = enabled
                     write_json(config_path, settings)
-                if action in ("auto", "initialize", "status", "silent-on", "silent-off"):
-                    legacy_stopped = migrate_legacy()
-                    if action == "silent-off":
-                        state = playback(stop=True)
-                    if not legacy_stopped:
-                        # Keep a newer install phase intact when another request is active.
-                        with lock("install.lock") as available:
-                            if available is not None:
-                                atomic_write(install_path, b"migration")
-                        return runtime_report(settings, "unknown", wake, True), 1
-                    with lock("install.lock") as available:
-                        if available is not None and install_phase() in ("attempted", "migration"):
-                            install_path.unlink(missing_ok=True)
-                    if action != "silent-off" and settings["silent"] and ready() and not install_path.exists():
-                        state = start_player()
-                if state is None:
-                    state = playback()
-                failed = wake is False or (action == "silent-off" and state != "off")
-                if action in ("initialize", "silent-on") and settings["silent"] and playback_failed.exists():
-                    failed = True
-                    sys.stderr.buffer.write(playback_failed.read_bytes()[-8192:])
-                return runtime_report(settings, state, wake, failed), int(failed)
+                    if not enabled:
+                        migrate_legacy()
+                        return int(playback(stop=True) != "off")
+                    playback_failed.unlink(missing_ok=True)
+                if action in ("auto", "silent-on") and settings.get("silent") and ready():
+                    with lock("install.lock", read_only=True) as available:
+                        if available is None:
+                            return int(action == "silent-on")
+                        migrate_legacy()
+                        return int(not resume_player())
+            return 0
 
         if __name__ == "__main__":
             action = sys.argv[1]
-            # Exclude these commands from the proxy stop-by-name fallback.
-            with contextlib.suppress(OSError):
-                Path("/proc/self/comm").write_text("asph-runtime")
-            if action == "apt-guard":
-                sys.exit(apt_guard())
-            if action == "play-loop":
-                play_loop()
-                sys.exit()
             try:
-                report, code = run(action)
-            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                print(f"Runtime command failed: {error}", file=sys.stderr)
+                try:
+                    info = root.lstat()
+                except FileNotFoundError:
+                    if action == "status":
+                        print(json.dumps(runtime_report({})))
+                        sys.exit()
+                    raise
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    raise OSError("Unsupported runtime directory")
+                if action == "status":
+                    print(json.dumps(runtime_state()))
+                    sys.exit()
+                os.umask(0o077)
+                # Exclude these commands from the proxy stop-by-name fallback.
+                with contextlib.suppress(OSError):
+                    Path("/proc/self/comm").write_text("asph-runtime")
+                if action == "apt-guard":
+                    sys.exit(apt_guard())
+                if action == "play-loop":
+                    play_loop()
+                    sys.exit()
+                try:
+                    code = run(action)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(f"Runtime command failed: {error}", file=sys.stderr)
+                    code = 1
+                if action != "auto":
+                    print(json.dumps(runtime_state()))
+                sys.exit(code if code >= 0 else 128 - code)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"Runtime state could not be verified: {error}", file=sys.stderr)
                 sys.exit(1)
-            if action != "auto":
-                print(json.dumps(report))
-            sys.exit(code if code >= 0 else 128 - code)
     """.trimIndent()
 }
