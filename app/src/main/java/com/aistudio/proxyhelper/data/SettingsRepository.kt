@@ -176,13 +176,6 @@ class SettingsRepository(context: Context) {
             prefs.edit().putBoolean(KEY_CLIENT_CONNECTION_CONFIRMED, value).apply()
         }
 
-    /** 上次确认反代在线的本地时间（毫秒）；0 表示从没在线过。 */
-    var lastOnlineAt: Long
-        get() = prefs.getLong(KEY_LAST_ONLINE_AT, 0L)
-        set(value) {
-            prefs.edit().putLong(KEY_LAST_ONLINE_AT, value).apply()
-        }
-
     /** 是否已通过本机反代确认导入过至少一个账号（用于首次导入后跳转账号页）。 */
     var hasImportedAccount: Boolean
         get() = prefs.getBoolean(KEY_HAS_IMPORTED_ACCOUNT, false)
@@ -229,7 +222,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted"
         private const val KEY_PERMISSION_WIZARD = "permission_wizard"
         private const val KEY_DEPLOY_SUCCEEDED = "deploy_succeeded"
-        private const val KEY_LAST_ONLINE_AT = "last_online_at"
         private const val KEY_HAS_IMPORTED_ACCOUNT = "has_imported_account"
     }
 }
