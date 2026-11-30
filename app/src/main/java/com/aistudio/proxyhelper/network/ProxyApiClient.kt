@@ -395,11 +395,11 @@ class ProxyApiClient {
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    val models = runCatching {
+                    val models = runCatching<List<String>?> {
                         response.use {
                             if (!it.isSuccessful) return@use null
                             val entries = JSONObject(it.body?.string().orEmpty()).getJSONArray("models")
-                            buildList {
+                            buildList<String> {
                                 for (i in 0 until entries.length()) {
                                     val model = entries.optJSONObject(i) ?: continue
                                     val name = model.optCleanString("name").removePrefix("models/")
