@@ -1101,35 +1101,30 @@ private fun ServiceStatusCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
+            val baseUrl = settings.localBaseUrl
+            val geminiUrl = "$baseUrl/v1beta"
+            val tavernUrl = "$baseUrl/tavern"
             AddressCopyRow(
-                label = "本机代理地址（填进酒馆用）",
-                url = settings.localBaseUrl,
-                onCopy = { onCopyText("本机地址", settings.localBaseUrl) }
+                label = "通用代理地址",
+                url = baseUrl,
+                usage = "客户端会自动补接口版本时，填写这个地址。",
+                copyLabel = "复制通用地址",
+                onCopy = { onCopyText("通用地址", baseUrl) }
             )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = { onCopyText("代理地址", settings.localBaseUrl) },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("复制地址", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                OutlinedButton(
-                    onClick = { onCopyText("Gemini 地址", "${settings.localBaseUrl}/v1beta") },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text("复制 /v1beta", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+            AddressCopyRow(
+                label = "Gemini API 地址",
+                url = geminiUrl,
+                usage = "客户端要求填写带 /v1beta 的 Gemini 接口前缀时使用。",
+                copyLabel = "复制 Gemini 地址",
+                onCopy = { onCopyText("Gemini 地址", geminiUrl) }
+            )
+            AddressCopyRow(
+                label = "酒馆记录地址",
+                url = tavernUrl,
+                usage = "填入酒馆 Google AI Studio 的反代地址。生成成功后，可在「账号 → 最近记录」查看输入和输出 Token。",
+                copyLabel = "复制酒馆地址",
+                onCopy = { onCopyText("酒馆地址", tavernUrl) }
+            )
 
             if (service.online) {
                 FilledTonalButton(
@@ -1382,33 +1377,38 @@ private fun StatusMetricChip(
 private fun AddressCopyRow(
     label: String,
     url: String,
+    usage: String,
+    copyLabel: String,
     onCopy: () -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text(
-                text = url,
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium
-            )
+            TextButton(onClick = onCopy) {
+                Text(copyLabel)
+            }
         }
-        IconButton(onClick = onCopy) {
-            Icon(
-                imageVector = Icons.Filled.ContentCopy,
-                contentDescription = "复制 $label",
-                modifier = Modifier.size(18.dp)
-            )
-        }
+        Text(
+            text = url,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium
+        )
+        Text(
+            text = usage,
+            modifier = Modifier.padding(top = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
