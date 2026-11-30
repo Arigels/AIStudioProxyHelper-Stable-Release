@@ -425,14 +425,6 @@ object TermuxBridge {
         clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
     }
 
-    fun readFromClipboard(context: Context): String {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            ?: return ""
-        val clip = clipboard.primaryClip ?: return ""
-        if (clip.itemCount <= 0) return ""
-        return clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
-    }
-
     fun openTermux(context: Context): Boolean {
         val launchIntent = context.packageManager.getLaunchIntentForPackage(TERMUX_PACKAGE)
             ?: return false

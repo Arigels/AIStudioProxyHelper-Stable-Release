@@ -19,7 +19,7 @@ private val REGION_GUIDE = ErrorGuide(
     ),
     fixes = listOf(
         "更换支持地区的网络节点，再发一次请求。",
-        "换一个支持地区的账号，重新导出并导入 Cookie。",
+        "请前往『导入』页登录并导入支持该地区的账号。",
         "仍然不通时，在浏览器直接打开 AI Studio 登录该账号，确认页面本身能进。"
     )
 )
@@ -33,7 +33,7 @@ private val RISK_GUIDE = ErrorGuide(
     ),
     fixes = listOf(
         "在浏览器完成 Google 的验证流程。",
-        "验证通过后，重新用 Cookie-Editor 导出该账号的 Cookie 并导入。",
+        "验证通过后，请前往『导入』页重新登录 AI Studio 并导入该账号。",
         "暂停这个账号 30 分钟，降低请求频率后再试。"
     )
 )
@@ -43,12 +43,12 @@ private val COOKIE_GUIDE = ErrorGuide(
     checks = listOf(
         "账号卡片显示「登录失效」。",
         "最近改过密码、退出过登录，或清理过浏览器数据。",
-        "导出的内容不是完整 JSON，而是链接或截断的一段文字。"
+        "内置登录页面是否提示会话尚未就绪。"
     ),
     fixes = listOf(
-        "在浏览器重新登录 AI Studio。",
-        "用 Cookie-Editor 导出 JSON 并复制。",
-        "回到账号页重新导入该账号的 Cookie。"
+        "在『导入』页点击『登录 AI Studio』。",
+        "完成 Google 登录和验证，进入 Playground。",
+        "点击『导入到本机反代』，再到『账号』页核对。"
     )
 )
 

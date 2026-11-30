@@ -8,7 +8,6 @@ import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentLine
 import com.aistudio.proxyhelper.agent.AgentMode
-import com.aistudio.proxyhelper.data.CookiePreflight
 import com.aistudio.proxyhelper.data.EnvironmentStatus
 import com.aistudio.proxyhelper.data.ErrorFinding
 import com.aistudio.proxyhelper.data.ImportResult
@@ -128,7 +127,6 @@ data class MainUiState(
     val agentLocalModels: List<String> = emptyList(),
     val agentLines: List<AgentLine> = emptyList(),
     val agentAnswer: String? = null,
-    val importingCookie: Boolean = false,
     val lastImportResult: ImportResult? = null,
     val showViewAccountsAction: Boolean = false,
     val navigateToAccountsSeq: Long = 0L,
@@ -256,13 +254,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
-
-    private val _manualImportDraft = MutableStateFlow("")
-    val manualImportDraft: StateFlow<String> = _manualImportDraft.asStateFlow()
-
-    fun updateManualImportDraft(text: String) {
-        _manualImportDraft.value = text
-    }
 
     init {
         OverlayState.dependencyOwner = this
@@ -507,7 +498,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val verdict = state.networkVerdict
         val guidance = when {
             status.online && status.accountsLoaded && status.accounts.isEmpty() ->
-                "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
+                "反代服务已上线。请在『导入』页点击『登录 AI Studio』。"
             status.online -> "反代运行中 · 本机地址可在悬浮窗复制"
             status.health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
             state.activeProxyAction == TermuxAction.STOP_SERVICE -> "停止中…"
@@ -516,7 +507,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             status.health == ProxyHealthState.UNKNOWN && !state.deploying -> status.health.label
             verdict != null -> verdict.message
             visibleError != null && visibleError.contains("403") ->
-                "Google 拒绝了访问：先确认梯子正常，再重新导入 Cookie"
+                "Google 拒绝了访问。请先确认网络能正常访问 Google。请前往『导入』页重新登录 AI Studio 并导入该账号。"
             visibleError != null -> "出错了，点开 App 按提示修复"
             state.deploying -> "正在${phase.label}，编译阶段没输出是正常的，请耐心等"
             !termuxInstalled -> "请下载 Termux。"
@@ -1446,77 +1437,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 导入 Cookie。提交给反代服务之前先做一次纯本地结构预检（不联网）：
-     * 复制成链接、JSON 被截断、只有游客 Cookie 这些问题当场拦下并给出可执行提示；
-     * 服务端返回「未探测到有效已登录 Google 账号」时，翻译成检查清单而不是只显示原文。
-     */
-    fun importCookies(rawCookies: String, probeMultiAccount: Boolean, namePrefix: String?) {
-        if (_uiState.value.importingCookie) return
-        val preflight = CookiePreflight.inspect(rawCookies)
-        if (!preflight.ok) {
-            val tip = preflight.errorChecklist ?: "这份内容不像 AI Studio 登录 Cookie"
-            LogCollector.append(
-                "[导入] 预检未通过：${tip.lineSequence().firstOrNull().orEmpty()}；" +
-                    preflight.debugSummary()
-            )
-            _uiState.update {
-                it.copy(
-                    importingCookie = false,
-                    lastImportResult = ImportResult(success = false, message = tip),
-                    showViewAccountsAction = false,
-                    snackbarMessage = "这份内容不像 AI Studio 登录 Cookie，已拦下（详见下方提示）"
-                )
-            }
-            return
-        }
-        // 只记字段名与域名，绝不记 value
-        LogCollector.append("[导入] 预检通过：${preflight.debugSummary()}")
-
-        val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    importingCookie = true,
-                    lastImportResult = null,
-                    showViewAccountsAction = false
-                )
-            }
-            val settings = _uiState.value.settings
-            val res = if (probeMultiAccount) {
-                apiClient.probeAndImportCookies(settings, rawCookies, namePrefix)
-            } else {
-                apiClient.importCookiesDirect(settings, rawCookies, namePrefix)
-            }
-            val shown = if (res.success) {
-                res
-            } else {
-                res.copy(message = CookiePreflight.translateServerError(res.message))
-            }
-            if (res.success) {
-                _manualImportDraft.compareAndSet(rawCookies, "")
-                markImportConfirmed()
-                refreshServiceStatus(silent = true)
-            } else {
-                LogCollector.append("[导入] 服务端拒绝：${res.message.lineSequence().firstOrNull().orEmpty()}")
-            }
-            _uiState.update {
-                it.copy(
-                    importingCookie = false,
-                    lastImportResult = shown,
-                    showViewAccountsAction = res.success && hadAccountBefore,
-                    navigateToAccountsSeq = if (res.success && !hadAccountBefore) {
-                        it.navigateToAccountsSeq + 1L
-                    } else {
-                        it.navigateToAccountsSeq
-                    },
-                    snackbarMessage = shown.message
-                )
-            }
-        }
-    }
-
-    /** 处理内置全屏登录页面确认导入后的脱敏结果。 */
     fun onBuiltInLoginResult(success: Boolean, message: String, importedCount: Int = if (success) 1 else 0) {
         val cleanMsg = message.ifBlank {
             if (success) "账号已导入本机反代。" else "导入失败。请检查反代服务后重试。"
@@ -1524,10 +1444,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (success) {
             val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
             markImportConfirmed()
+            detailsRefresh?.cancel()
+            detailsRefresh = null
             refreshServiceStatus(silent = true)
             _uiState.update {
                 it.copy(
-                    importingCookie = false,
                     lastImportResult = ImportResult(
                         success = true,
                         message = cleanMsg,
@@ -1545,7 +1466,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _uiState.update {
                 it.copy(
-                    importingCookie = false,
                     lastImportResult = ImportResult(
                         success = false,
                         message = cleanMsg,

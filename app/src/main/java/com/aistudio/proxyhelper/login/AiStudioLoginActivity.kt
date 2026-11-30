@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.aistudio.proxyhelper.data.CookiePreflight
+import com.aistudio.proxyhelper.data.ProxySettings
 import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.network.ProxyApiClient
 import kotlinx.coroutines.CoroutineScope
@@ -40,11 +41,6 @@ import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebRequestError
 import java.io.File
 
-/**
- * 仅按需开启的全屏 AI Studio 登录页。
- * 运行于独立的 :login 进程与单次隔离 profile 目录，关闭时释放视图、会话并彻底清理会话目录。
- * 不忽略 TLS 错误，不注入密码或验证码，仅在用户明确点击「导入到本机反代」后提取当前会话最小 Cookie 发送到本机环回反代。
- */
 class AiStudioLoginActivity : Activity() {
 
     companion object {
@@ -53,11 +49,14 @@ class AiStudioLoginActivity : Activity() {
         const val EXTRA_RESULT_COUNT = "extra_result_count"
 
         private const val EXTRACT_TIMEOUT_MS = 8_000L
+        private const val LOGIN_UNAVAILABLE = "内置登录暂不可用。请返回『导入』页重试。"
+        private const val SESSION_NOT_READY = "暂时无法导入账号。AI Studio 会话尚未就绪。请回到 Playground 后重试。"
+        private const val SESSION_CHANGED = "本次导入已结束。AI Studio 的当前账号或页面已变化。请确认目标账号后重试。"
         private var runtimeCreatedInProcess = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val sessions = mutableListOf<GeckoSession>()
 
     private var runtime: GeckoRuntime? = null
@@ -68,7 +67,6 @@ class AiStudioLoginActivity : Activity() {
     private var sessionDir: File? = null
 
     private var ownsRuntime = false
-    private var runtimeExited = false
     private var closing = false
     private var active = false
 
@@ -79,15 +77,23 @@ class AiStudioLoginActivity : Activity() {
     private var secureHost = ""
     private var canGoBack = false
 
-    private var extensionReportedReady = false
-    private var readyReason = ""
-    private var importing = false
+    private data class ImportRequest(
+        val id: Int,
+        val epoch: Int,
+        val revision: Int,
+        val settings: ProxySettings
+    )
+
+    private var readyRevision: Int? = null
+    private var nextRequestId = 0
+    private var pendingExtraction: ImportRequest? = null
+    private var submitting = false
+    private val importing: Boolean get() = pendingExtraction != null || submitting
     private var imported = false
     private var fatalErrorText: String? = null
     private var inlineNoticeText: String? = null
     private var detailedStepsVisible = false
 
-    // UI references
     private lateinit var stepLoginView: TextView
     private lateinit var stepPlaygroundView: TextView
     private lateinit var stepImportView: TextView
@@ -101,9 +107,9 @@ class AiStudioLoginActivity : Activity() {
     private lateinit var retryBtn: Button
 
     private val extractTimeoutRunnable = Runnable {
-        if (importing && !imported && !closing) {
-            importing = false
-            inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
+        if (pendingExtraction != null) {
+            pendingExtraction = null
+            inlineNoticeText = "未收到登录会话。读取会话耗时过长。请点击『导入到本机反代』重试。"
             updateHeaderUi()
         }
     }
@@ -138,7 +144,6 @@ class AiStudioLoginActivity : Activity() {
             val createdRuntime = GeckoRuntime.create(applicationContext, runtimeSettings)
             runtime = createdRuntime
             createdRuntime.setDelegate {
-                runtimeExited = true
                 stopLoginProcess()
             }
 
@@ -158,36 +163,37 @@ class AiStudioLoginActivity : Activity() {
                         if (closing || isFinishing || isDestroyed) return@accept
                         if (installed == null) {
                             showFatalState(
-                                message = "内置登录组件暂不可用。请返回「导入」页重试，或使用手动导入。",
+                                message = LOGIN_UNAVAILABLE,
                                 allowRetry = false
                             )
                             return@accept
                         }
                         extension = installed
                         registerBridgeDelegate(installed)
+                        createdRuntime.webExtensionController.setTabActive(initialSession, true)
                         initialSession.loadUri(AiStudioLoginSession.HOME_URL)
                     },
                     {
                         if (closing || isFinishing || isDestroyed) return@accept
                         showFatalState(
-                            message = "内置登录组件暂不可用。请返回「导入」页重试，或使用手动导入。",
+                            message = LOGIN_UNAVAILABLE,
                             allowRetry = false
                         )
                     }
                 )
         } catch (_: UnsatisfiedLinkError) {
             showFatalState(
-                message = "此设备暂无法使用内置登录。请返回导入页手动导入。",
+                message = LOGIN_UNAVAILABLE,
                 allowRetry = false
             )
         } catch (_: NoClassDefFoundError) {
             showFatalState(
-                message = "此设备暂无法使用内置登录。请返回导入页手动导入。",
+                message = LOGIN_UNAVAILABLE,
                 allowRetry = false
             )
         } catch (_: Throwable) {
             showFatalState(
-                message = "此设备暂无法使用内置登录。请返回导入页手动导入。",
+                message = LOGIN_UNAVAILABLE,
                 allowRetry = false
             )
         }
@@ -220,7 +226,6 @@ class AiStudioLoginActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // Row 1: Title + 返回导入页
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -241,7 +246,6 @@ class AiStudioLoginActivity : Activity() {
         titleRow.addView(backBtn)
         header.addView(titleRow)
 
-        // Row 2: Step indicators
         val stepRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, dp(4))
@@ -258,7 +262,6 @@ class AiStudioLoginActivity : Activity() {
         stepRow.addView(stepImportView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(stepRow)
 
-        // Row 3: Current status banner
         statusBannerView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.parseColor("#1E3A8A"))
@@ -272,7 +275,6 @@ class AiStudioLoginActivity : Activity() {
             topMargin = dp(4)
         })
 
-        // Row 4: Action buttons (打开 Playground / 导入到本机反代 / 查看详细步骤)
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -308,7 +310,6 @@ class AiStudioLoginActivity : Activity() {
         actionRow.addView(detailToggleBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(actionRow)
 
-        // Expandable detailed steps (available even when overlay is turned off)
         val detailText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.parseColor("#334155"))
@@ -341,13 +342,11 @@ class AiStudioLoginActivity : Activity() {
 
         root.addView(header)
 
-        // Divider
         val divider = View(this).apply {
             setBackgroundColor(Color.parseColor("#E2E8F0"))
         }
         root.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
 
-        // Fatal/load error view (shown instead of GeckoView when incompatible, extension fails, or page load fails)
         errorContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -399,7 +398,9 @@ class AiStudioLoginActivity : Activity() {
                     return
                 }
                 bridgePort?.setDelegate(null)
+                invalidateSession()
                 bridgePort = port
+                updateHeaderUi()
                 port.setDelegate(object : WebExtension.PortDelegate {
                     override fun onPortMessage(message: Any, p: WebExtension.Port) {
                         if (closing || isFinishing || isDestroyed || p !== bridgePort) return
@@ -410,6 +411,8 @@ class AiStudioLoginActivity : Activity() {
                     override fun onDisconnect(p: WebExtension.Port) {
                         if (p === bridgePort) {
                             bridgePort = null
+                            invalidateSession()
+                            updateHeaderUi()
                         }
                     }
                 })
@@ -418,79 +421,93 @@ class AiStudioLoginActivity : Activity() {
     }
 
     private fun handleBridgeMessage(json: JSONObject) {
+        val revision = json.optInt("revision", -1)
         when (json.optString("op")) {
             "ready_state" -> {
-                val ready = json.optBoolean("ready", false)
-                val reason = json.optString("reason", "")
-                readyReason = reason
-                if (reason == "multi_account") {
-                    extensionReportedReady = false
-                    inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
-                } else {
-                    extensionReportedReady = ready
-                    if (ready) inlineNoticeText = null
+                if (json.optString("url") != currentUrl) return
+                val ready = json.optBoolean("ready") && revision >= 0
+                val nextRevision = revision.takeIf { ready }
+                if (readyRevision != null && readyRevision != nextRevision) invalidateSession()
+                readyRevision = nextRevision
+                if (!ready && inlineNoticeText == null && isSessionEligible()) {
+                    inlineNoticeText = SESSION_NOT_READY
+                } else if (ready && inlineNoticeText == SESSION_NOT_READY) {
+                    inlineNoticeText = null
                 }
                 updateHeaderUi()
             }
-            "extract_error" -> {
-                if (!importing) return
+            "extract_error", "cookies_payload" -> {
+                val request = pendingExtraction ?: return
+                if (json.optInt("requestId", -1) != request.id ||
+                    json.optInt("epoch", -1) != request.epoch || revision != request.revision
+                ) return
+
                 mainHandler.removeCallbacks(extractTimeoutRunnable)
-                importing = false
-                inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
+                pendingExtraction = null
+                val cookies = json.optJSONArray("cookies")
+                when {
+                    request.epoch != epoch || readyRevision != request.revision ||
+                        !isSessionEligible() || !matchesImportSettings(request.settings) ||
+                        json.optString("reason") == "session_changed" -> {
+                        invalidateSession()
+                        inlineNoticeText = SESSION_CHANGED
+                    }
+                    json.optString("op") != "cookies_payload" || cookies == null ->
+                        inlineNoticeText = SESSION_NOT_READY
+                    else -> {
+                        performLoopbackImport(request, cookies)
+                        return
+                    }
+                }
                 updateHeaderUi()
-            }
-            "cookies_payload" -> {
-                if (!importing || imported) return
-                mainHandler.removeCallbacks(extractTimeoutRunnable)
-                val msgEpoch = json.optInt("epoch", -1)
-                if (msgEpoch != epoch || !isSessionEligible()) {
-                    importing = false
-                    inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
-                    updateHeaderUi()
-                    return
-                }
-                val cookiesArr = json.optJSONArray("cookies")
-                if (cookiesArr == null || cookiesArr.length() == 0) {
-                    importing = false
-                    inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
-                    updateHeaderUi()
-                    return
-                }
-                performLoopbackImport(cookiesArr)
             }
         }
     }
 
-    private fun performLoopbackImport(cookiesArr: JSONArray) {
-        val rawCookies = cookiesArr.toString()
-        val preflight = CookiePreflight.inspect(rawCookies)
-        if (!preflight.ok) {
-            importing = false
-            inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
+    private fun matchesImportSettings(snapshot: ProxySettings): Boolean {
+        val current = SettingsRepository(applicationContext).load()
+        return current.localBaseUrl == snapshot.localBaseUrl && current.webPassword == snapshot.webPassword
+    }
+
+    private fun performLoopbackImport(request: ImportRequest, cookies: JSONArray) {
+        val rawCookies = cookies.toString()
+        if (!CookiePreflight.inspect(rawCookies)) {
+            inlineNoticeText = SESSION_NOT_READY
             updateHeaderUi()
             return
         }
 
-        val settings = SettingsRepository(applicationContext).load()
+        submitting = true
+        updateHeaderUi()
         activityScope.launch {
-            val result = ProxyApiClient().importCookiesDirect(settings, rawCookies, null)
+            val result = ProxyApiClient().importCookiesDirect(request.settings, rawCookies)
             if (closing || isFinishing || isDestroyed) return@launch
-            importing = false
-            if (result.success) {
+            submitting = false
+            if (request.epoch != epoch || !isSessionEligible() || !matchesImportSettings(request.settings)) {
+                inlineNoticeText = SESSION_CHANGED
+            } else if (result.success) {
                 imported = true
-                inlineNoticeText = "账号已导入本机反代。"
-                updateHeaderUi()
                 val out = Intent().apply {
                     putExtra(EXTRA_RESULT_SUCCESS, true)
-                    putExtra(EXTRA_RESULT_MESSAGE, "账号已导入本机反代。")
-                    putExtra(EXTRA_RESULT_COUNT, result.importedCount.coerceAtLeast(1))
+                    putExtra(EXTRA_RESULT_MESSAGE, result.message)
+                    putExtra(EXTRA_RESULT_COUNT, result.importedCount)
                 }
                 setResult(RESULT_OK, out)
                 finish()
             } else {
-                inlineNoticeText = result.message.ifBlank { "导入失败。请检查反代服务后重试。" }
-                updateHeaderUi()
+                inlineNoticeText = result.message
             }
+            updateHeaderUi()
+        }
+    }
+
+    private fun invalidateSession() {
+        epoch++
+        readyRevision = null
+        if (importing) inlineNoticeText = SESSION_CHANGED
+        if (pendingExtraction != null) {
+            pendingExtraction = null
+            mainHandler.removeCallbacks(extractTimeoutRunnable)
         }
     }
 
@@ -506,10 +523,12 @@ class AiStudioLoginActivity : Activity() {
                 gesture: Boolean
             ) {
                 if (!acceptsPageEvents(s)) return
-                currentUrl = url.orEmpty()
+                val nextUrl = url.orEmpty()
+                if (nextUrl != currentUrl) invalidateSession()
+                currentUrl = nextUrl
                 if (AiStudioLoginSession.isGoogleRejectedUrl(currentUrl)) {
                     showFatalState(
-                        message = "无法完成 AI Studio 登录。请重试，或返回导入页手动导入。",
+                        message = "无法完成 AI Studio 登录。请检查网络后重试。",
                         allowRetry = true
                     )
                     return
@@ -525,10 +544,14 @@ class AiStudioLoginActivity : Activity() {
                 s: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest
             ): GeckoResult<AllowOrDeny> {
-                if (importing || imported || closing || isFinishing || isDestroyed) {
+                if (imported || closing || isFinishing || isDestroyed) {
                     return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
                 val permitted = AiStudioLoginSession.allowsNavigation(request.uri)
+                if (permitted && s === session && importing && request.uri != currentUrl) {
+                    invalidateSession()
+                    updateHeaderUi()
+                }
                 return GeckoResult.fromValue(if (permitted) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
             }
 
@@ -540,13 +563,11 @@ class AiStudioLoginActivity : Activity() {
                 if (acceptsPageEvents(s) && fatalErrorText == null) {
                     loaded = false
                     secure = false
-                    extensionReportedReady = false
                     showFatalState(
-                        message = "无法完成 AI Studio 登录。请重试，或返回导入页手动导入。",
+                        message = "无法完成 AI Studio 登录。请检查网络后重试。",
                         allowRetry = true
                     )
                 }
-                // 禁止忽略 TLS 错误或回退非 HTTPS
                 return null
             }
 
@@ -557,11 +578,15 @@ class AiStudioLoginActivity : Activity() {
                 session = popup
                 loaded = false
                 secure = false
-                extensionReportedReady = false
-                epoch++
+                invalidateSession()
                 mainHandler.post {
-                    if (!closing && !isFinishing && !isDestroyed) {
+                    if (acceptsPageEvents(popup)) {
+                        geckoView?.releaseSession()
                         geckoView?.setSession(popup)
+                        runtime?.webExtensionController?.apply {
+                            setTabActive(old, false)
+                            setTabActive(popup, true)
+                        }
                         updateHeaderUi()
                     }
                 }
@@ -573,8 +598,7 @@ class AiStudioLoginActivity : Activity() {
                 if (!acceptsPageEvents(s)) return
                 loaded = false
                 secure = false
-                extensionReportedReady = false
-                epoch++
+                invalidateSession()
                 currentUrl = url
                 updateHeaderUi()
             }
@@ -583,7 +607,7 @@ class AiStudioLoginActivity : Activity() {
                 if (!acceptsPageEvents(s)) return
                 loaded = success
                 if (!success && fatalErrorText == null) {
-                    extensionReportedReady = false
+                    invalidateSession()
                 }
                 updateHeaderUi()
             }
@@ -595,8 +619,8 @@ class AiStudioLoginActivity : Activity() {
                 if (!acceptsPageEvents(s)) return
                 secure = info.isSecure && !info.isException
                 secureHost = info.host.orEmpty()
-                if (!secure) {
-                    extensionReportedReady = false
+                if (!secure || secureHost != "aistudio.google.com") {
+                    invalidateSession()
                 }
                 updateHeaderUi()
             }
@@ -605,36 +629,41 @@ class AiStudioLoginActivity : Activity() {
     }
 
     private fun acceptsPageEvents(source: GeckoSession): Boolean =
-        source === session && !importing && !imported && !closing && !isFinishing && !isDestroyed
+        source === session && !imported && !closing && !isFinishing && !isDestroyed
 
     private fun isSessionEligible(): Boolean {
-        if (closing || fatalErrorText != null || importing || imported) return false
+        if (!active || closing || isFinishing || isDestroyed || fatalErrorText != null || imported) return false
+        if (session == null || !AiStudioLoginSession.allowsNavigation(currentUrl)) return false
         return AiStudioLoginSession.isPlaygroundEligible(currentUrl, loaded, secure, secureHost)
     }
 
     private fun navigateToPlayground() {
         if (importing || imported || closing || fatalErrorText != null) return
         inlineNoticeText = null
-        extensionReportedReady = false
+        invalidateSession()
         session?.loadUri(AiStudioLoginSession.HOME_URL)
         updateHeaderUi()
     }
 
     private fun triggerImport() {
         if (importing || imported || closing || fatalErrorText != null) return
-        if (!extensionReportedReady || !isSessionEligible()) {
-            inlineNoticeText = "尚未取得可导入的账号会话。请确认已登录 AI Studio。"
+        val revision = readyRevision
+        if (revision == null || !isSessionEligible()) {
+            inlineNoticeText = SESSION_NOT_READY
             updateHeaderUi()
             return
         }
         val activePort = bridgePort
         if (activePort == null) {
-            inlineNoticeText = "内置登录组件暂不可用。请返回「导入」页重试，或使用手动导入。"
+            inlineNoticeText = LOGIN_UNAVAILABLE
             updateHeaderUi()
             return
         }
 
-        importing = true
+        val request = ImportRequest(
+            ++nextRequestId, epoch, revision, SettingsRepository(applicationContext).load()
+        )
+        pendingExtraction = request
         inlineNoticeText = "正在导入账号。"
         updateHeaderUi()
 
@@ -644,20 +673,22 @@ class AiStudioLoginActivity : Activity() {
             activePort.postMessage(
                 JSONObject()
                     .put("op", "extract_cookies")
-                    .put("epoch", epoch)
+                    .put("epoch", request.epoch)
+                    .put("requestId", request.id)
+                    .put("revision", request.revision)
+                    .put("url", currentUrl)
             )
         }.onFailure {
             mainHandler.removeCallbacks(extractTimeoutRunnable)
-            importing = false
-            inlineNoticeText = "内置登录组件暂不可用。请返回「导入」页重试，或使用手动导入。"
+            pendingExtraction = null
+            inlineNoticeText = LOGIN_UNAVAILABLE
             updateHeaderUi()
         }
     }
 
     private fun showFatalState(message: String, allowRetry: Boolean) {
         fatalErrorText = message
-        extensionReportedReady = false
-        importing = false
+        invalidateSession()
         geckoView?.visibility = View.GONE
         errorMessageView.text = message
         retryBtn.visibility = if (allowRetry) View.VISIBLE else View.GONE
@@ -677,7 +708,7 @@ class AiStudioLoginActivity : Activity() {
     }
 
     private fun updateHeaderUi() {
-        val readyNow = extensionReportedReady && isSessionEligible()
+        val readyNow = readyRevision != null && isSessionEligible()
         val currentStep = AiStudioLoginSession.resolveStep(currentUrl, readyNow)
 
         styleStepChip(stepLoginView, currentStep == AiStudioLoginSession.LoginStep.GOOGLE_LOGIN, currentStep.ordinal > 0)
@@ -686,7 +717,7 @@ class AiStudioLoginActivity : Activity() {
 
         val bannerText = when {
             fatalErrorText != null -> fatalErrorText!!
-            importing -> "正在导入账号。"
+            importing && inlineNoticeText != SESSION_CHANGED -> "正在导入账号。"
             imported -> "账号已导入本机反代。"
             inlineNoticeText != null -> inlineNoticeText!!
             readyNow -> "已进入 Playground。请点击「导入到本机反代」。"
@@ -694,7 +725,7 @@ class AiStudioLoginActivity : Activity() {
         }
         statusBannerView.text = bannerText
         val isErrorBanner = fatalErrorText != null ||
-            (inlineNoticeText != null && !importing && !imported)
+            (inlineNoticeText != null && (!importing || inlineNoticeText == SESSION_CHANGED) && !imported)
         statusBannerView.setTextColor(
             Color.parseColor(
                 when {
@@ -757,6 +788,7 @@ class AiStudioLoginActivity : Activity() {
 
     override fun onPause() {
         active = false
+        if (importing) invalidateSession()
         super.onPause()
     }
 
@@ -803,8 +835,6 @@ class AiStudioLoginActivity : Activity() {
         runtime = null
         if (rt != null) {
             runCatching { rt.shutdown() }
-        } else {
-            runtimeExited = true
         }
         mainHandler.postDelayed({ stopLoginProcess() }, 1000L)
         super.onDestroy()

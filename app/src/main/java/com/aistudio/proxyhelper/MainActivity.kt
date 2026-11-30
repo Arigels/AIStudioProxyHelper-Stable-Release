@@ -633,18 +633,12 @@ private fun AIStudioProxyApp(
                         onGoToImport = { selectedTab = MainActivity.TAB_IMPORT }
                     )
 
-                    MainActivity.TAB_IMPORT -> {
-                        val cookieText by viewModel.manualImportDraft.collectAsState()
-                        ImportScreen(
-                            uiState = uiState,
-                            cookieText = cookieText,
-                            onCookieTextChange = viewModel::updateManualImportDraft,
-                            onImportCookies = viewModel::importCookies,
-                            onBuiltInLoginResult = viewModel::onBuiltInLoginResult,
-                            onGoToAccounts = { selectedTab = MainActivity.TAB_ACCOUNTS },
-                            onShowMessage = viewModel::showMessage
-                        )
-                    }
+                    MainActivity.TAB_IMPORT -> ImportScreen(
+                        uiState = uiState,
+                        onBuiltInLoginResult = viewModel::onBuiltInLoginResult,
+                        onGoToAccounts = { selectedTab = MainActivity.TAB_ACCOUNTS },
+                        onShowMessage = viewModel::showMessage
+                    )
 
                     MainActivity.TAB_USAGE -> UsageScreen(
                         uiState = uiState,

@@ -83,7 +83,7 @@ object ErrorCodeRules {
                 kind = ErrorKind.RISK,
                 title = "403（账号被 Google 判定为异常活动，需要完成验证）",
                 cause = "账号被 Google 判定为异常活动，需要完成验证",
-                nextStep = "在浏览器登录该账号完成验证，再重新导出并导入 Cookie。",
+                nextStep = "请先完成 Google 安全验证。请前往『导入』页重新登录 AI Studio 并导入该账号。",
                 account = account
             )
         }
@@ -94,7 +94,7 @@ object ErrorCodeRules {
                 kind = ErrorKind.COOKIE,
                 title = "401 / 403（Cookie 已失效或已被撤销）",
                 cause = "Cookie 已失效或已被撤销",
-                nextStep = "重新用 Cookie-Editor 导出并导入该账号的 Cookie。",
+                nextStep = "请前往『导入』页重新登录 AI Studio 并导入该账号。",
                 account = account
             )
         }

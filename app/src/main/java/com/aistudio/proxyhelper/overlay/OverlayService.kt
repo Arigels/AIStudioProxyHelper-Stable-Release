@@ -789,7 +789,7 @@ class OverlayService : Service() {
             showTakeover -> "已掉线 ${offlineSec} 秒"
             statusStale -> "状态待同步 · 打开 App 刷新"
             snapshot.error != null -> "阶段：失败（${snapshot.error}）"
-            needCookie -> "阶段：反代服务已上线，请在「导入」页导入账号"
+            needCookie -> "反代服务已上线。请在『导入』页点击『登录 AI Studio』。"
             snapshot.online -> "阶段：服务已启动"
             snapshot.changingProxy -> snapshot.guidance
             !snapshot.deploying -> snapshot.health.label
@@ -858,7 +858,7 @@ class OverlayService : Service() {
                     visibility = View.VISIBLE
                     setTextColor(Color.parseColor("#DBEAFE"))
                     background = tutorialPanelBackground()
-                    text = "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
+                    text = "反代服务已上线。请在『导入』页点击『登录 AI Studio』。"
                     setOnClickListener(null)
                 }
                 tutorialButton?.apply {
@@ -1106,7 +1106,7 @@ class OverlayService : Service() {
         altBtn: TextView?
     ) {
         tut.setTextColor(Color.parseColor("#DBEAFE"))
-        tut.text = "反代服务已上线。请在「导入」页登录 AI Studio 或导入 Cookie。"
+        tut.text = "反代服务已上线。请在『导入』页点击『登录 AI Studio』。"
         btn?.visibility = View.VISIBLE
         btn?.isEnabled = true
         btn?.alpha = 1f

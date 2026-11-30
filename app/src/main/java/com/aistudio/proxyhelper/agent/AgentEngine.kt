@@ -320,9 +320,9 @@ class AgentEngine {
 你掌握的知识：
 - 酒馆设置：点左上角插头图标 → API 类型选「Chat Completion」→ 来源选「Google AI Studio」→ 反向代理地址填 {BASE} → 代理密码随便填（如 123）→ 连接后自动拉取模型。
 - 如果客户端装在电脑上，不能填 127.0.0.1，要填手机在局域网的 IP，端口相同。
-- 模型列表为空：通常是还没导入 Google Cookie，或 Cookie 过期，去 App「账号」页重新导入。
+- 模型列表为空：通常是尚未导入账号或 Cookie 已过期。请前往『导入』页重新登录 AI Studio 并导入该账号。
 - 连不上：确认反代服务在运行、地址端口正确、手机和客户端在同一台设备或同一局域网。
-- 403：Cookie 失效或账号被风控，重新导出导入 Cookie；确认梯子正常。
+- 403：Cookie 失效或账号被风控。请确认网络可用。请前往『导入』页重新登录 AI Studio 并导入该账号。
 - 429：触发限流，系统会按模型冷却并自动切换账号，等一会或加账号；额度每天下午 4 点（美西午夜）重置。
 - 回复很慢：换 flash 类模型；检查梯子速度。
 - 不支持图片/联网：确认模型本身支持，并在请求里带上对应参数。
@@ -346,7 +346,7 @@ class AgentEngine {
 - bind permission denied / 端口小于 1024：端口必须在 1024~65535，去「反代」页高级设置改成 8080 后重启。
 - Address already in use：端口被占用，先停止服务或换一个端口再启动。
 - Could not resolve host / Failed to fetch / Connection refused / 超时：VPN（梯子）没开或断了；先开 VPN，再重试。
-- 403 / 401：Google Cookie 失效或被风控，或 VPN 节点被拦截，换节点并重新在「账号」页导入 Cookie。
+- 403 / 401：Google Cookie 失效或账号被风控，也可能是 VPN 节点被拦截。请检查节点。请前往『导入』页重新登录 AI Studio 并导入该账号。
 - 429：Google 账号限流或额度耗尽，请等待冷却自动结束或切换/导入更多备用小号（不要强行重试以免触发风控）。
 - 编译阶段无输出：Go/Zig 编译签名引擎需 5~15 分钟且少输出，属正常，请耐心等待。
 """
@@ -379,7 +379,7 @@ ARGS: 参数（没有参数就写空）
 2) 若 Termux 未安装或调用权限不足，请提示用户回到反代页完成首次准备。
 3) 尚未部署时，用 finish 提示：首次部署请在「反代」页点击「一键部署反代」，并在 Termux 中查看进度。
 4) 用户确认已有安装且希望重新安装时，才用 install。随后用 wait 和 get_status 检查进度，最多重复检查 8 次。
-5) 服务在线后，finish 并提示用户去「导入」页导入 Cookie。
+5) 服务在线后，finish 并提示用户。反代服务已上线。请在『导入』页点击『登录 AI Studio』。
 6) 如果出现端口、网络或空间问题，提供对应的修复步骤。
 
 重要规则：
@@ -400,8 +400,7 @@ ARGS: 参数（没有参数就写空）
 - 编译阶段（安装 Go/Zig 并编译 SpiderMonkey 签名引擎）通常要 5~15 分钟且几乎无输出，属于正常现象，不要误判为卡死。
 - 服务常驻内存约 35~50MB，冷启动很快；不需要浏览器，也不需要远程签名节点。
 - 防掉线：Termux 通知栏 Acquire Wakelock + 电池无限制白名单。
-- Cookie 获取：手机装 Microsoft Edge、Firefox 安卓版或狐猴浏览器（手机版 Chrome 不支持扩展），安装 Cookie-Editor，登录 aistudio.google.com 后 Export as JSON。
-- 导入 Cookie：服务启动后在浏览器打开 http://localhost:8080 → 账号管理 → 导入凭据；一个 Cookie 可自动识别多个子账号（u/0、u/1...）。
+- 反代运行后，在『导入』页点击『登录 AI Studio』，进入 Playground 后点击『导入到本机反代』。多个账号请逐个登录并导入。
 - 客户端配置：酒馆选 Chat Completion + 来源 Google AI Studio；其他客户端必须选 Google Gemini 协议，绝不能选 OpenAI 格式；本项目没有 /v1/chat/completions。
 - 限流：429 按模型独立冷却并自动切号，每天下午 4 点（美西午夜）重置额度。
 - 代理：如果需要代理才能访问 Google，可在安装时加 --proxy http://127.0.0.1:7890。

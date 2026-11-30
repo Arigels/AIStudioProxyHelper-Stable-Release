@@ -806,13 +806,13 @@ private fun AccountQuotaItemCard(
                         (acc.sessionExpired || serverMark?.kind == ErrorKind.COOKIE || serverMark?.kind == ErrorKind.RISK)
                     val statusHint = when {
                         !acc.enabled -> "该账号已手动停用，不参与轮询；需要时打开右侧开关。"
-                        acc.sessionExpired -> "Cookie 已失效，请前往「导入」页重新登录 AI Studio 或导入 Cookie。"
+                        acc.sessionExpired -> "Cookie 已失效。请前往『导入』页重新登录 AI Studio 并导入该账号。"
                         serverMark?.kind == ErrorKind.REGION ->
                             "该账号所在地区不支持此服务，需要更换支持地区的账号或更换网络节点。"
                         serverMark?.kind == ErrorKind.RISK ->
-                            "Google 要求该账号完成本人验证，请前往「导入」页重新登录完成验证。"
+                            "Google 要求该账号完成本人验证。请前往『导入』页重新登录 AI Studio 并导入该账号。"
                         serverMark?.kind == ErrorKind.COOKIE ->
-                            "Cookie 已过期或被撤销，请前往「导入」页重新登录 AI Studio 或导入 Cookie。"
+                            "Cookie 已过期或被撤销。请前往『导入』页重新登录 AI Studio 并导入该账号。"
                         isActive -> null
                         acc.cooldownRemainingSec > 0 -> "已触发 429（请求过于频繁或额度耗尽，被限流），倒计时结束后自动恢复。"
                         !acc.isAvailable -> "已触发 429（该模型在当前账号上达到频率或额度上限），服务会自动切换到其它账号。"

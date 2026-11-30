@@ -2,7 +2,6 @@ package com.aistudio.proxyhelper.ui
 
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -11,7 +10,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,29 +24,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Login
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,27 +47,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.login.AiStudioLoginActivity
 import com.aistudio.proxyhelper.login.AiStudioLoginSession
-import com.aistudio.proxyhelper.termux.TermuxBridge
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 fun ImportScreen(
     uiState: MainUiState,
-    cookieText: String,
-    onCookieTextChange: (String) -> Unit,
-    onImportCookies: (rawCookies: String, probeMulti: Boolean, namePrefix: String?) -> Unit,
     onBuiltInLoginResult: (success: Boolean, message: String, importedCount: Int) -> Unit,
     onGoToAccounts: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var firstGuideExpanded by rememberSaveable { mutableStateOf(true) }
     var multiGuideExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -92,44 +74,6 @@ fun ImportScreen(
         }
     }
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val maxBytes = 2 * 1024 * 1024
-                        val buffer = ByteArray(8192)
-                        val output = java.io.ByteArrayOutputStream()
-                        var total = 0
-                        while (true) {
-                            val readCount = stream.read(buffer)
-                            if (readCount < 0) break
-                            total += readCount
-                            if (total > maxBytes) {
-                                error("文件超过 2MB，请确认选择的是 Cookie JSON 文件")
-                            }
-                            output.write(buffer, 0, readCount)
-                        }
-                        String(output.toByteArray(), Charsets.UTF_8)
-                    } ?: error("无法打开所选文件")
-                }
-            }
-            result.onSuccess { text ->
-                if (text.isBlank()) {
-                    onShowMessage("选中的文件是空的")
-                } else {
-                    onCookieTextChange(text)
-                    onShowMessage("已从文件读取（${text.length} 字符），点击下方按钮即可导入")
-                }
-            }.onFailure { e ->
-                onShowMessage("读取文件失败：${e.message ?: "未知错误"}")
-            }
-        }
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -137,7 +81,6 @@ fun ImportScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // ── 1. 内置登录 AI Studio 主入口 ──
         ElevatedCard(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp)
@@ -246,7 +189,6 @@ fun ImportScreen(
             }
         }
 
-        // ── 2. 第一次登录逐步指引 ──
         ImportGuideCard(
             title = "第一次登录",
             expanded = firstGuideExpanded,
@@ -259,7 +201,6 @@ fun ImportScreen(
             )
         )
 
-        // ── 3. 导入多个账号指引 ──
         ImportGuideCard(
             title = "导入多个账号",
             expanded = multiGuideExpanded,
@@ -270,115 +211,6 @@ fun ImportScreen(
                 "回到「账号」页确认两个账号均已显示。需要切换反代使用的账号时，点击「切换下一账号」。"
             )
         )
-
-        // ── 4. 手动导入备用入口（已有 Cookie JSON） ──
-        ElevatedCard(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Text(
-                    text = "手动导入",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "已有 Cookie JSON 时，请在「导入」页点击「粘贴 Cookie」或「从文件导入」。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = {
-                            val clip = TermuxBridge.readFromClipboard(context)
-                            if (clip.isBlank()) {
-                                onShowMessage("剪贴板是空的，请先复制 Cookie JSON")
-                            } else {
-                                onCookieTextChange(clip)
-                                onShowMessage("已从系统剪贴板读取（${clip.length} 字符）")
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.ContentPaste,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("粘贴 Cookie", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            filePickerLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                        },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.FolderOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("从文件导入", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-
-                OutlinedTextField(
-                    value = cookieText,
-                    onValueChange = onCookieTextChange,
-                    label = { Text("Cookie JSON 内容") },
-                    placeholder = { Text("在这里粘贴...") },
-                    minLines = 4,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Button(
-                    onClick = {
-                        if (!uiState.service.online) {
-                            onShowMessage("反代服务未运行。请启动服务后再导入。")
-                            return@Button
-                        }
-                        onImportCookies(cookieText, true, null)
-                    },
-                    enabled = !uiState.importingCookie && cookieText.isNotBlank(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    if (uiState.importingCookie) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("正在导入账号。")
-                    } else {
-                        Icon(
-                            Icons.Filled.VpnKey,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("导入并自动识别所有账号", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
 
         Spacer(modifier = Modifier.height(8.dp))
     }
