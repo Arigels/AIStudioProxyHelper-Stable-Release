@@ -768,14 +768,15 @@ object TermuxBridge {
         val callback = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or mutable)
         TermuxResultReceiver.pending[requestId] = result
         try {
+            val body = SilentKeepaliveCommands.command(action, ::shellQuote)
             val dispatched = if (action == RuntimeAction.STATUS) {
                 dispatchCommand(
-                    context, SilentKeepaliveCommands.statusCommand(::shellQuote), background = true,
+                    context, body, background = true,
                     callback = callback, readRuntimeStatus = true
                 )
             } else {
                 val command = captureOutput(
-                    SilentKeepaliveCommands.command(action), operationId = requireNotNull(operationId),
+                    body, operationId = requireNotNull(operationId),
                     privateDiagnostics = true
                 )
                 dispatchCommand(context, command, background = true, callback = callback)

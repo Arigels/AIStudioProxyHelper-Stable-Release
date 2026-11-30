@@ -91,17 +91,8 @@ data class DependencySetup(
     }
 }
 
-internal fun runtimeInstallFailureMessage(installPhase: String?): String {
-    val phase = when (installPhase) {
-        "migration" -> "未能停止旧播放器"
-        "update" -> "未能更新 Termux 软件包索引"
-        "install" -> "未能安装 SoX 和 play-audio"
-        "audio" -> "未能生成或验证 WAV"
-        "startup" -> "未能设置 Termux 自动启动"
-        else -> "安装过程中发生错误"
-    }
-    return "静音播放器未能安装。$phase。点击『重试安装』。"
-}
+internal const val MPV_INSTALL_FAILED = "mpv 安装失败。请确认 VPN 已连接、Termux 软件源可访问，再重试。"
+internal const val SILENT_UNINSTALL_FAILED = "静音保活尚未卸载完成。请重试卸载。"
 
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
@@ -147,7 +138,7 @@ data class MainUiState(
     val runtimeReport: RuntimeReport? = null,
     val runtimeAction: RuntimeAction? = null,
     val runtimeFeedback: String? = null,
-    val runtimeFailedAction: RuntimeAction? = null,
+    val runtimeFeedbackAction: RuntimeAction? = null,
     val runtimeQueryFailed: Boolean = false,
     val publicNetworkAlert: PublicNetworkRisk? = null,
     val showSecurityKeyDialog: Boolean = false,
@@ -190,7 +181,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PROXY_UNCONFIRMED = "暂无法确认反代启停结果。请在 Termux 检查对应会话后重试。"
         private const val TERMUX_PROBE_UNCONFIRMED = "未收到 Termux 检测结果，请重新检测。"
         private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
-        private const val RUNTIME_PERMISSION_FAILED = "现象：未能操作后台运行选项。\n原因：Termux 授权或外部调用不可用。\n下一步：返回「反代」页检查 Termux 授权后重试。"
         private const val RUNTIME_UNCONFIRMED = "现象：暂时无法确认执行结果。\n原因：Termux 未返回可核实的状态。\n下一步：打开 Termux 检查是否正常运行，再返回「反代」页查看。"
         private const val RUNTIME_COMMAND_FAILED = "现象：Termux 未能完成操作。\n原因：后台命令执行失败。\n下一步：打开 Termux 检查环境，返回后重试。"
         private const val START_PERMISSION_REQUIRED =
@@ -691,19 +681,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.runtimeAction != null || runtimeStatusJob?.isActive == true) return
         val generation = runtimeStatusGeneration
         runtimeStatusJob = viewModelScope.launch {
-            val result = TermuxBridge.runRuntimeCommand(getApplication(), RuntimeAction.STATUS, 10_000L)
-            if (generation != runtimeStatusGeneration) return@launch
-            val report = result.report
-            _uiState.update {
-                val recoveredInstall = it.runtimeFailedAction == RuntimeAction.INSTALL &&
-                    report?.install == RuntimeInstall.INSTALLED
-                it.copy(
-                    runtimeReport = report,
-                    runtimeQueryFailed = report == null,
-                    runtimeFailedAction = it.runtimeFailedAction.takeUnless { recoveredInstall },
-                    runtimeFeedback = it.runtimeFeedback.takeUnless { recoveredInstall }
-                )
-            }
+            do {
+                val result = TermuxBridge.runRuntimeCommand(getApplication(), RuntimeAction.STATUS, 10_000L)
+                if (generation != runtimeStatusGeneration) return@launch
+                val report = result.report
+                _uiState.update { state ->
+                    val recovered = when (state.runtimeFeedbackAction) {
+                        RuntimeAction.INSTALL_MPV -> report?.install == RuntimeInstall.NEEDS_SCRIPT
+                        RuntimeAction.UNINSTALL -> report?.install == RuntimeInstall.NEEDS_MPV &&
+                            state.runtimeFeedback == SILENT_UNINSTALL_FAILED
+                        else -> false
+                    }
+                    state.copy(
+                        runtimeReport = report,
+                        runtimeQueryFailed = report == null,
+                        runtimeFeedbackAction = state.runtimeFeedbackAction.takeUnless { recovered },
+                        runtimeFeedback = state.runtimeFeedback.takeUnless { recovered }
+                    )
+                }
+                if (report?.install != RuntimeInstall.INSTALLING_MPV || !foreground) break
+                delay(4_000L)
+            } while (foreground)
         }
     }
 
@@ -712,77 +710,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshRuntimeStatus()
             return
         }
-        if (_uiState.value.runtimeAction != null) return
-        val label = when (action) {
-            RuntimeAction.INSTALL_WAKE -> "安装唤醒锁"
-            RuntimeAction.UNINSTALL_WAKE -> "卸载唤醒锁"
-            RuntimeAction.SILENT_ON -> "开启静音保活"
-            RuntimeAction.SILENT_OFF -> "关闭静音保活"
-            RuntimeAction.INSTALL -> "安装静音保活"
-            RuntimeAction.UNINSTALL -> "卸载静音保活"
-            RuntimeAction.STATUS -> return
-        }
+        val state = _uiState.value
+        if (state.runtimeAction != null || state.runtimeReport?.allows(action) != true) return
         runtimeStatusGeneration++
+        runtimeStatusJob?.cancel()
+        runtimeStatusJob = null
         val outputId = java.util.UUID.randomUUID().toString()
         _uiState.update {
-            it.copy(
-                runtimeAction = action,
-                runtimeFeedback = null,
-                runtimeFailedAction = null
-            )
+            it.copy(runtimeAction = action, runtimeFeedback = null, runtimeFeedbackAction = null)
         }
         viewModelScope.launch {
-            val result = TermuxBridge.runRuntimeCommand(
-                getApplication(), action, if (action == RuntimeAction.INSTALL) 120_000L else 20_000L, outputId
-            )
-            val failure = runtimeFailureMessage(action, label, result)
-            val summary = failure ?: when (action) {
-                RuntimeAction.INSTALL_WAKE -> "唤醒锁自动申请已安装。"
-                RuntimeAction.UNINSTALL_WAKE -> "已取消自动申请唤醒锁。"
-                RuntimeAction.SILENT_ON -> "静音保活已开启。"
-                RuntimeAction.SILENT_OFF -> "静音保活已停止播放。"
-                RuntimeAction.INSTALL -> "静音保活已安装。"
-                RuntimeAction.UNINSTALL -> "静音保活已卸载。"
-                RuntimeAction.STATUS -> error("Unexpected status operation")
-            }
-            // A status already dispatched can finish, but its generation cannot overwrite this action.
-            runtimeStatusJob?.join()
+            val timeout = if (action == RuntimeAction.INSTALL_MPV) 15_000L else 25_000L
+            val result = TermuxBridge.runRuntimeCommand(getApplication(), action, timeout, outputId)
+            val message = runtimeActionMessage(action, result)
             _uiState.update {
                 it.copy(
                     runtimeReport = result.report,
+                    runtimeQueryFailed = result.report == null,
                     runtimeAction = null,
-                    runtimeFeedback = summary,
-                    runtimeFailedAction = action.takeIf { failure != null }
+                    runtimeFeedback = message,
+                    runtimeFeedbackAction = action.takeIf { message != null }
                 )
             }
             refreshRuntimeStatus()
         }
     }
 
-    private fun runtimeFailureMessage(action: RuntimeAction, label: String, result: TermuxRuntimeResult): String? {
+    private fun runtimeActionMessage(action: RuntimeAction, result: TermuxRuntimeResult): String? {
         val report = result.report
-        val verified = report != null && !result.commandFailed && when (action) {
-            RuntimeAction.INSTALL_WAKE -> report.wakeInstalled
-            RuntimeAction.UNINSTALL_WAKE -> !report.wakeInstalled
-            RuntimeAction.INSTALL -> report.install == RuntimeInstall.INSTALLED
-            RuntimeAction.UNINSTALL -> report.install == RuntimeInstall.ABSENT && report.playback == RuntimePlayback.OFF
-            RuntimeAction.SILENT_ON -> report.silentEnabled == true && report.playback == RuntimePlayback.ON
-            RuntimeAction.SILENT_OFF -> report.silentEnabled == false && report.playback == RuntimePlayback.OFF
-            RuntimeAction.STATUS -> false
+        if (result.accessUnavailable) {
+            return "请授权 Termux 外部调用，重新检测后再试。"
         }
-        if (verified) return null
-        if (action == RuntimeAction.INSTALL) {
-            return runtimeInstallFailureMessage(report?.installPhase)
+        if (report != null && !result.commandFailed) {
+            when (action) {
+                RuntimeAction.INSTALL_WAKE -> if (report.wakeInstalled == true) return "唤醒锁自动申请已安装。"
+                RuntimeAction.UNINSTALL_WAKE -> if (report.wakeInstalled == false) return "已取消自动申请唤醒锁。"
+                RuntimeAction.INSTALL_MPV -> if (report.install == RuntimeInstall.NEEDS_SCRIPT) return null
+                RuntimeAction.PREPARE -> if (report.install == RuntimeInstall.NEEDS_AUTOSTART) return null
+                RuntimeAction.AUTOSTART, RuntimeAction.SILENT_ON ->
+                    if (report.silentEnabled == true && report.playback == RuntimePlayback.ON) return null
+                RuntimeAction.SILENT_OFF ->
+                    if (report.silentEnabled == false && report.playback == RuntimePlayback.OFF) return null
+                RuntimeAction.UNINSTALL ->
+                    if (report.install == RuntimeInstall.NEEDS_MPV && report.playback == RuntimePlayback.OFF) {
+                        return "静音保活已卸载。"
+                    }
+                RuntimeAction.STATUS -> return null
+            }
         }
-        if (action == RuntimeAction.UNINSTALL) {
-            return "静音保活未能完全卸载。请确认 Termux 已授权，再重试卸载。"
-        }
-        return when {
-            result.accessUnavailable -> RUNTIME_PERMISSION_FAILED
-            result.exitCode != null && result.exitCode != 0 ->
-                "${label}失败（退出码 ${result.exitCode}）。请在 Termux 查看对应会话后重试。"
-            result.commandFailed -> RUNTIME_COMMAND_FAILED
-            else -> RUNTIME_UNCONFIRMED
+        if (report?.install == RuntimeInstall.INSTALLING_MPV && action == RuntimeAction.INSTALL_MPV) return null
+        if (report == null && !result.commandFailed) return RUNTIME_UNCONFIRMED
+        return when (report?.failure) {
+            "busy" -> "Termux 正在处理保活设置。请重新检测后再试。"
+            "state" -> "静音保活状态已变化。请重新检测。"
+            "startup" -> "未能设置 Bash 自启动。请检查 Termux 的 Bash 启动文件是否可写，再重试。"
+            else -> when (action) {
+                RuntimeAction.INSTALL_MPV -> MPV_INSTALL_FAILED
+                RuntimeAction.PREPARE -> "未能准备保活脚本和音轨。请重新检测后重试。"
+                RuntimeAction.AUTOSTART, RuntimeAction.SILENT_ON -> "静音保活未能开始播放。请重新检测后重试。"
+                RuntimeAction.SILENT_OFF -> "暂无法确认静音保活已停止。请重新检测后重试。"
+                RuntimeAction.UNINSTALL -> SILENT_UNINSTALL_FAILED
+                else -> RUNTIME_COMMAND_FAILED
+            }
         }
     }
 

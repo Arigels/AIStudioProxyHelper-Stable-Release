@@ -209,20 +209,40 @@ enum class RuntimeAction(val argument: String) {
     UNINSTALL_WAKE("uninstall-wake"),
     SILENT_ON("silent-on"),
     SILENT_OFF("silent-off"),
-    INSTALL("install"),
+    INSTALL_MPV("install-mpv"),
+    PREPARE("prepare"),
+    AUTOSTART("autostart"),
     UNINSTALL("uninstall")
 }
 
 enum class RuntimePlayback { ON, OFF, UNKNOWN }
-enum class RuntimeInstall { ABSENT, INSTALLED, RUNNING, FAILED, REMOVE_PENDING }
+enum class RuntimeInstall {
+    NEEDS_MPV, INSTALLING_MPV, MPV_FAILED, NEEDS_SCRIPT, NEEDS_AUTOSTART,
+    INSTALLED, REMOVE_PENDING, EXTERNAL, OTHER, UNKNOWN
+}
 
 data class RuntimeReport(
-    val wakeInstalled: Boolean,
+    val wakeInstalled: Boolean?,
     val silentEnabled: Boolean?,
     val playback: RuntimePlayback,
     val install: RuntimeInstall,
-    val installPhase: String? = null
-)
+    val mpvAvailable: Boolean,
+    val wakeRefreshOk: Boolean?,
+    val failure: String?
+) {
+    fun allows(action: RuntimeAction): Boolean = when (action) {
+        RuntimeAction.STATUS -> true
+        RuntimeAction.INSTALL_WAKE -> wakeInstalled == false
+        RuntimeAction.UNINSTALL_WAKE -> wakeInstalled == true
+        RuntimeAction.INSTALL_MPV -> install == RuntimeInstall.NEEDS_MPV || install == RuntimeInstall.MPV_FAILED
+        RuntimeAction.PREPARE -> install == RuntimeInstall.NEEDS_SCRIPT
+        RuntimeAction.AUTOSTART -> install == RuntimeInstall.NEEDS_AUTOSTART
+        RuntimeAction.SILENT_ON -> install == RuntimeInstall.INSTALLED &&
+            silentEnabled == false && playback == RuntimePlayback.OFF
+        RuntimeAction.SILENT_OFF -> install == RuntimeInstall.INSTALLED && silentEnabled == true
+        RuntimeAction.UNINSTALL -> install == RuntimeInstall.INSTALLED || install == RuntimeInstall.REMOVE_PENDING
+    }
+}
 
 data class PublicNetworkRisk(
     val key: String,

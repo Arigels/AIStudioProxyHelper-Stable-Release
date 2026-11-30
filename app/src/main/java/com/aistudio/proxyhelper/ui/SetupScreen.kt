@@ -160,7 +160,7 @@ fun SetupScreen(
             action = uiState.runtimeAction,
             queryFailed = uiState.runtimeQueryFailed,
             feedback = uiState.runtimeFeedback,
-            failedAction = uiState.runtimeFailedAction,
+            feedbackAction = uiState.runtimeFeedbackAction,
             onAction = onRuntimeAction,
             onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
         )
@@ -1289,7 +1289,7 @@ private fun RuntimeRecommendationsCard(
     action: RuntimeAction?,
     queryFailed: Boolean,
     feedback: String?,
-    failedAction: RuntimeAction?,
+    feedbackAction: RuntimeAction?,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
@@ -1326,67 +1326,106 @@ private fun RuntimeRecommendationsCard(
                 style = typography.bodyMedium
             )
             report?.wakeInstalled?.let { installed ->
-                val removeWake = installed || failedAction == RuntimeAction.UNINSTALL_WAKE
                 OutlinedButton(onClick = {
-                    onAction(if (removeWake) RuntimeAction.UNINSTALL_WAKE else RuntimeAction.INSTALL_WAKE)
+                    onAction(if (installed) RuntimeAction.UNINSTALL_WAKE else RuntimeAction.INSTALL_WAKE)
                 }, enabled = canOperate) {
-                    Text(if (removeWake) "卸载唤醒锁" else "安装唤醒锁")
+                    Text(if (installed) "卸载唤醒锁" else "安装唤醒锁")
                 }
             }
-            HorizontalDivider()
-            val install = report?.install
-            val stateText = when {
-                action == RuntimeAction.UNINSTALL -> "正在卸载"
-                action == RuntimeAction.INSTALL || install == RuntimeInstall.RUNNING -> "正在安装"
-                report == null && !queryFailed -> "正在检测…"
-                report?.playback == RuntimePlayback.ON -> "正在播放"
-                report?.playback == RuntimePlayback.UNKNOWN -> "暂无法确认播放状态"
-                install == RuntimeInstall.ABSENT || install == RuntimeInstall.FAILED -> "未安装"
-                report?.playback == RuntimePlayback.OFF -> "未播放"
-                else -> "暂无法确认播放状态"
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            val wakeFeedback = feedbackAction == RuntimeAction.INSTALL_WAKE || feedbackAction == RuntimeAction.UNINSTALL_WAKE
+            if (wakeFeedback && feedback != null) Text(feedback, style = typography.bodyMedium)
+
+            val stage = report?.install
+            if (stage != RuntimeInstall.OTHER) {
+                HorizontalDivider()
                 Text("静音保活", style = typography.titleMedium)
-                Text(stateText, style = typography.bodyMedium)
-            }
-            when (install) {
-                RuntimeInstall.INSTALLED, RuntimeInstall.REMOVE_PENDING -> {
-                    OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
-                        Text("卸载静音保活")
+                Text("可选功能，按需启用。", style = typography.bodyMedium)
+                val installing = action == RuntimeAction.INSTALL_MPV || stage == RuntimeInstall.INSTALLING_MPV
+                if (installing) {
+                    Text(
+                        "Termux 正在安装 mpv，可能需要几分钟。请保持 VPN 连接和 Termux 运行，可先使用其他 App，安装完成后返回这里继续。",
+                        style = typography.bodyMedium
+                    )
+                } else {
+                    when (stage) {
+                        RuntimeInstall.NEEDS_MPV, RuntimeInstall.MPV_FAILED -> {
+                            if (report?.mpvAvailable == false) {
+                                Text("请先连接 VPN，再点击「安装 mpv」。", style = typography.bodyMedium)
+                            }
+                            OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL_MPV) }, enabled = canOperate) {
+                                Text(if (stage == RuntimeInstall.MPV_FAILED) "重试安装 mpv" else "安装 mpv")
+                            }
+                        }
+                        RuntimeInstall.NEEDS_SCRIPT -> {
+                            Text("mpv 已安装。点击「合一保活脚本」继续。", style = typography.bodyMedium)
+                            OutlinedButton(onClick = { onAction(RuntimeAction.PREPARE) }, enabled = canOperate) {
+                                Text("合一保活脚本")
+                            }
+                        }
+                        RuntimeInstall.NEEDS_AUTOSTART -> {
+                            OutlinedButton(onClick = { onAction(RuntimeAction.AUTOSTART) }, enabled = canOperate) {
+                                Text("自启动")
+                            }
+                        }
+                        RuntimeInstall.INSTALLED -> {
+                            val playbackText = when {
+                                report?.playback == RuntimePlayback.ON && report.silentEnabled == true ->
+                                    "静音保活已开启 · 正在播放"
+                                report?.playback == RuntimePlayback.OFF && report.silentEnabled == false -> "已关闭"
+                                else -> "暂无法确认播放状态"
+                            }
+                            Text(playbackText, style = typography.bodyMedium)
+                            if (report?.wakeRefreshOk == false) {
+                                Text("唤醒锁刷新失败。请在 Termux 通知中检查唤醒锁。", style = typography.bodyMedium)
+                            }
+                            val toggle = if (report?.silentEnabled == true) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON
+                            OutlinedButton(
+                                onClick = { onAction(toggle) },
+                                enabled = canOperate && report?.allows(toggle) == true
+                            ) {
+                                Text(if (toggle == RuntimeAction.SILENT_OFF) "关闭" else "开启")
+                            }
+                            OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
+                                Text("卸载")
+                            }
+                        }
+                        RuntimeInstall.REMOVE_PENDING -> {
+                            OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
+                                Text("卸载")
+                            }
+                        }
+                        RuntimeInstall.EXTERNAL -> {
+                            Text("已检测到现有 mpv 保活", style = typography.bodyMedium)
+                            Text(
+                                if (report?.playback == RuntimePlayback.ON) "正在播放" else "暂无法确认播放状态",
+                                style = typography.bodyMedium
+                            )
+                        }
+                        RuntimeInstall.UNKNOWN, null -> {
+                            Text(
+                                if (stage == null && !queryFailed && action == null) "正在检测…"
+                                else "暂无法确认静音保活状态",
+                                style = typography.bodyMedium
+                            )
+                        }
+                        RuntimeInstall.INSTALLING_MPV, RuntimeInstall.OTHER -> Unit
                     }
                 }
-                RuntimeInstall.ABSENT, RuntimeInstall.FAILED -> {
-                    OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = canOperate) {
-                        Text(if (failedAction == RuntimeAction.INSTALL || install == RuntimeInstall.FAILED) "重试安装" else "安装静音保活")
-                    }
+                val message = when {
+                    !wakeFeedback && feedback != null && !installing -> feedback
+                    stage == RuntimeInstall.MPV_FAILED -> MPV_INSTALL_FAILED
+                    stage == RuntimeInstall.REMOVE_PENDING -> SILENT_UNINSTALL_FAILED
+                    queryFailed && canOperate -> "请检查 Termux 外部调用授权后再试。"
+                    else -> null
                 }
-                else -> Unit
-            }
-            if (install == RuntimeInstall.INSTALLED && report?.silentEnabled != null) {
-                val enabled = report.silentEnabled
-                Text(if (enabled) "自动播放已开启" else "自动播放已关闭", style = typography.bodyMedium)
-                val stop = enabled || (failedAction == RuntimeAction.SILENT_OFF && report.playback != RuntimePlayback.OFF)
-                OutlinedButton(
-                    onClick = { onAction(if (stop) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
-                    enabled = canOperate
+                if (message != null) Text(message, style = typography.bodyMedium)
+                if (queryFailed || stage == RuntimeInstall.UNKNOWN || installing ||
+                    (stage == RuntimeInstall.INSTALLED && report?.playback == RuntimePlayback.UNKNOWN)
                 ) {
-                    Text(if (stop) "关闭静音保活" else "开启静音保活")
+                    TextButton(onClick = { onAction(RuntimeAction.STATUS) }, enabled = canOperate) {
+                        Text("重新检测")
+                    }
                 }
-            }
-            val message = feedback ?: when (install) {
-                RuntimeInstall.FAILED -> runtimeInstallFailureMessage(report?.installPhase)
-                RuntimeInstall.REMOVE_PENDING -> "静音保活未能完全卸载。请确认 Termux 已授权，再重试卸载。"
-                else -> null
-            }
-            if (message != null) Text(message, style = typography.bodyMedium)
-            if (queryFailed) {
-                Text("暂无法确认保活状态。请检查 Termux 授权，然后返回此页。", style = typography.bodyMedium)
-            }
-            if (queryFailed || install == RuntimeInstall.RUNNING || report?.playback == RuntimePlayback.UNKNOWN) {
-                TextButton(onClick = { onAction(RuntimeAction.STATUS) }, enabled = canOperate) { Text("重新检测") }
             }
         }
     }
