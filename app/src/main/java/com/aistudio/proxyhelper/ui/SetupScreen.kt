@@ -82,6 +82,9 @@ import com.aistudio.proxyhelper.network.NetworkVerdict
 import com.aistudio.proxyhelper.termux.TermuxBridge
 import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
 
+internal const val TERMUX_OVERLAY_SETTINGS_ACTION = "打开 Termux 权限设置"
+internal const val TERMUX_OVERLAY_SETTINGS_HINT = "如果打开应用列表，请选择 Termux。"
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SetupScreen(
@@ -91,6 +94,7 @@ fun SetupScreen(
     onRequestTermuxPermission: () -> Unit,
     onConfigureTermux: () -> Unit,
     onOpenTermux: () -> Unit,
+    onOpenTermuxOverlaySettings: () -> Unit,
     onEndDeploy: () -> Unit,
     onDependencyCommand: (TermuxDependencyCommand) -> Unit,
     onContinueDependencySetup: () -> Unit,
@@ -146,6 +150,7 @@ fun SetupScreen(
             onSaveTavernCommand = onSaveTavernCommand,
             onClearTavernCommand = onClearTavernCommand,
             onOpenTermux = onOpenTermux,
+            onOpenTermuxOverlaySettings = onOpenTermuxOverlaySettings,
             onProxyAction = ::triggerAction,
             onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
@@ -753,6 +758,7 @@ private fun RestartProxyCard(
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
     onOpenTermux: () -> Unit,
+    onOpenTermuxOverlaySettings: () -> Unit,
     onProxyAction: (TermuxAction) -> Unit,
     onCopyProxyStart: () -> Unit
 ) {
@@ -760,6 +766,7 @@ private fun RestartProxyCard(
     var isEditing by rememberSaveable { mutableStateOf(false) }
     var draftCommand by rememberSaveable(savedCommand) { mutableStateOf(savedCommand) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showStopConfirm by remember { mutableStateOf(false) }
     var showTooLongError by remember { mutableStateOf(false) }
     val showInputArea = savedCommand.isEmpty() || isEditing
     val isConfirmedOffline = uiState.deploySucceeded && uiState.activeProxyAction == null &&
@@ -790,6 +797,25 @@ private fun RestartProxyCard(
                 TextButton(onClick = { showClearConfirm = false }) {
                     Text("取消")
                 }
+            }
+        )
+    }
+
+    if (showStopConfirm) {
+        AlertDialog(
+            onDismissRequest = { showStopConfirm = false },
+            title = { Text("停止反代") },
+            text = { Text("请稍等 Termux 完成停服。如果窗口显示「按回车关闭此窗口」，再按回车。") },
+            confirmButton = {
+                Button(onClick = {
+                    if (showStopConfirm) {
+                        showStopConfirm = false
+                        onProxyAction(TermuxAction.STOP_SERVICE)
+                    }
+                }) { Text("继续停服") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStopConfirm = false }) { Text("取消") }
             }
         )
     }
@@ -945,6 +971,13 @@ private fun RestartProxyCard(
                 Text(it, style = MaterialTheme.typography.bodySmall)
             }
 
+            if (uiState.tavernOverlayPermissionRequired) {
+                Text(TERMUX_OVERLAY_SETTINGS_HINT, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = onOpenTermuxOverlaySettings, modifier = Modifier.fillMaxWidth()) {
+                    Text(TERMUX_OVERLAY_SETTINGS_ACTION)
+                }
+            }
+
             val action = if (health == ProxyHealthState.ONLINE) TermuxAction.STOP_SERVICE else TermuxAction.START_SERVICE
             val label = when {
                 uiState.activeProxyAction == TermuxAction.STOP_SERVICE -> "停止中…"
@@ -952,7 +985,10 @@ private fun RestartProxyCard(
                 else -> action.title
             }
             Button(
-                onClick = { onProxyAction(action) },
+                onClick = {
+                    if (action == TermuxAction.STOP_SERVICE) showStopConfirm = true
+                    else onProxyAction(action)
+                },
                 enabled = !uiState.deploying && uiState.activeProxyAction == null &&
                     uiState.visibleProxyStartId == null && uiState.dependencySetup == null &&
                     !uiState.applyingTermuxPermission,

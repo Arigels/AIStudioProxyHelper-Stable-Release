@@ -38,7 +38,11 @@ enum class TermuxDependencyCommand(val shellCommand: String) {
 sealed class TermuxCommandOutcome {
     data class Exited(val exitCode: Int) : TermuxCommandOutcome()
     data object ExternalAppsDisabled : TermuxCommandOutcome()
-    data class TermuxError(val err: Int, val message: String) : TermuxCommandOutcome()
+    data class TermuxError(
+        val err: Int,
+        val message: String,
+        val overlayPermissionDenied: Boolean
+    ) : TermuxCommandOutcome()
     data object Unconfirmed : TermuxCommandOutcome()
 }
 
@@ -65,6 +69,13 @@ object TermuxBridge {
     private const val ACTION_TERMUX_CMD_RESULT = "com.aistudio.proxyhelper.ACTION_TERMUX_CMD_RESULT"
     private const val SCHEME_TERMUX_CMD = "aistudio-termux-cmd"
 
+    private val overlayPermissionDenial = Regex(
+        """(?i)(?:display over other apps|draw over (?:other )?apps|SYSTEM_ALERT_WINDOW)[^\r\n]*""" +
+            """(?:not granted|not allowed|denied|is required)|""" +
+            """(?:显示在其他应用上层|在其他应用上层显示|悬浮窗)[^\r\n]*(?:未授予|未授权|未开启|被拒绝)|""" +
+            """(?:请允许|请授予|请开启)[^\r\n]*(?:显示在其他应用上层|在其他应用上层显示|悬浮窗)"""
+    )
+
     private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
     private val receiverRegistered = AtomicBoolean(false)
     private val nextPendingCode = AtomicInteger(1000)
@@ -84,7 +95,11 @@ object TermuxBridge {
                     if (errmsg.contains("allow-external-apps")) {
                         TermuxCommandOutcome.ExternalAppsDisabled
                     } else {
-                        TermuxCommandOutcome.TermuxError(err, errmsg)
+                        TermuxCommandOutcome.TermuxError(
+                            err,
+                            errmsg,
+                            overlayPermissionDenied = overlayPermissionDenial.containsMatchIn(errmsg)
+                        )
                     }
                 }
                 exitCode != null -> TermuxCommandOutcome.Exited(exitCode)
@@ -510,7 +525,7 @@ object TermuxBridge {
             sessionName = TermuxAction.STOP_SERVICE.title
         )
 
-    /** null means Android did not expose a definite cross-package permission state. */
+    /** Default modes and inaccessible cross-package checks leave the grant unknown. */
     @Suppress("DEPRECATION")
     fun termuxOverlayAllowed(context: Context): Boolean? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true

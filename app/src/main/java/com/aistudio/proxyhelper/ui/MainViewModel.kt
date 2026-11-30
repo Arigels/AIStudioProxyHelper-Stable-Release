@@ -157,6 +157,7 @@ data class MainUiState(
     val bulkToggling: Boolean = false,
     val tavernStartCommand: String = "",
     val tavernOperation: TermuxOperation? = null,
+    val tavernOverlayPermissionRequired: Boolean = false,
     val tavernStartPending: Boolean = false,
     val proxyOperation: TermuxOperation? = null,
     val visibleProxyStartId: String? = null,
@@ -194,6 +195,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "Termux 拒绝启动请求。外部调用未开启。请在 Termux 启用外部调用后重试。"
         private const val TERMUX_FOREGROUND_FAILED =
             "Termux 未切到前台。系统可能限制了切换。请点击 Termux 通知继续，或复制命令后手动运行。"
+        private const val TAVERN_OVERLAY_REQUIRED = "请允许 Termux 显示在其他应用上层，返回后再点启动。"
         private const val TERMUX_OVERLAY_REQUIRED = "请在系统设置中允许 Termux 显示在其他应用上层，再试一次。"
         private const val PROXY_ALREADY_ONLINE = "反代已在运行"
         private const val START_CLICK_INTERVAL_MS = 750L
@@ -1058,12 +1060,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun proxyOperationCurrent(settings: ProxySettings, generation: Long): Boolean =
         settings === _uiState.value.settings && generation == termuxPermissionGeneration
 
-    private fun finishOperation(id: String, result: String) {
+    private fun finishOperation(id: String, result: String, tavernOverlayPermissionRequired: Boolean = false) {
         _uiState.update { state ->
             when (id) {
                 state.deploymentOperation?.id -> state.copy(deploymentOperation = TermuxOperation(id, result))
                 state.proxyOperation?.id -> state.copy(proxyOperation = TermuxOperation(id, result))
-                state.tavernOperation?.id -> state.copy(tavernOperation = TermuxOperation(id, result))
+                state.tavernOperation?.id -> state.copy(
+                    tavernOperation = TermuxOperation(id, result),
+                    tavernOverlayPermissionRequired = tavernOverlayPermissionRequired
+                )
                 else -> state
             }
         }
@@ -1312,7 +1317,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val output = LogCollector.operationOutput(id)
             val receipt = startHandle?.result
             val outcome = if (receipt?.isCompleted == true) receipt.await() else null
-            val failure = startFailureMessage(outcome, TermuxAction.START_SERVICE.title, settings.port)
+            val failure = startFailureMessage(outcome, TermuxAction.START_SERVICE, settings.port)
             val exit = output?.exitCode ?: (outcome as? TermuxCommandOutcome.Exited)?.exitCode
             if (failure != null || (exit != null && exit != 0)) {
                 val result = failure ?: if (exit == 78) "无法确认当前监听进程，请检查后重试。"
@@ -1842,11 +1847,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(tavernStartCommand = "") }
     }
 
-    private fun showVisibleCommandResult(action: TermuxAction, message: String) {
+    private fun showVisibleCommandResult(
+        action: TermuxAction,
+        message: String,
+        tavernOverlayPermissionRequired: Boolean = false
+    ) {
         val operation = TermuxOperation(java.util.UUID.randomUUID().toString(), message)
         _uiState.update {
-            if (action == TermuxAction.START_TAVERN) it.copy(tavernOperation = operation)
-            else it.copy(proxyOperation = operation)
+            if (action == TermuxAction.START_TAVERN) it.copy(
+                tavernOperation = operation,
+                tavernOverlayPermissionRequired = tavernOverlayPermissionRequired
+            ) else it.copy(proxyOperation = operation)
         }
     }
 
@@ -1891,7 +1902,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return TermuxActionHandoff.FINISHED
         }
         if (TermuxBridge.termuxOverlayAllowed(ctx) == false) {
-            showVisibleCommandResult(action, TERMUX_OVERLAY_REQUIRED)
+            showVisibleCommandResult(
+                action,
+                if (tavern) TAVERN_OVERLAY_REQUIRED else TERMUX_OVERLAY_REQUIRED,
+                tavernOverlayPermissionRequired = tavern
+            )
             return TermuxActionHandoff.FINISHED
         }
         if (lastStartClicks[action]?.let { now - it < START_CLICK_INTERVAL_MS } == true) {
@@ -1905,8 +1920,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         previous?.let { startResultJobs.remove(it.id)?.cancel() }
         val operation = TermuxOperation(id)
         _uiState.update {
-            if (tavern) it.copy(tavernOperation = operation, tavernStartPending = true)
-            else it.copy(
+            if (tavern) it.copy(
+                tavernOperation = operation,
+                tavernOverlayPermissionRequired = false,
+                tavernStartPending = true
+            ) else it.copy(
                 proxyOperation = operation,
                 activeProxyAction = if (stopping) action else null,
                 visibleProxyStartId = if (stopping) null else id
@@ -1915,8 +1933,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!tavern) invalidateServiceRefresh()
         updateOverlaySnapshot(_uiState.value.service)
 
-        // Reuse the launcher task when it exists. The RUN_COMMAND itself creates only the requested session.
-        if (!TermuxBridge.openTermux(ctx)) {
+        // Proxy actions keep the launcher handoff. Tavern opens its own session through RUN_COMMAND.
+        if (!tavern && !TermuxBridge.openTermux(ctx)) {
             finishOperation(id, TERMUX_FOREGROUND_FAILED)
             finishVisibleCommand(action, id)
             return TermuxActionHandoff.FINISHED
@@ -1972,8 +1990,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val stopping = action == TermuxAction.STOP_SERVICE
         val proxyStart = action == TermuxAction.START_SERVICE
-        val port = if (action == TermuxAction.START_TAVERN) null else settings.port.coerceIn(1024, 65535)
-        val unconfirmed = "暂无法确认${action.title}结果。请检查 Termux 的上层显示权限和对应会话。"
+        val tavern = action == TermuxAction.START_TAVERN
+        val port = if (tavern) null else settings.port.coerceIn(1024, 65535)
+        val unconfirmed = if (tavern) "暂未确认酒馆启动结果。请查看 Termux 酒馆会话。"
+            else "暂无法确认${action.title}结果。请检查 Termux 的上层显示权限和对应会话。"
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = requireNotNull(handle.result)
@@ -1983,8 +2003,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     finishVisibleCommand(action, id)
                 }
                 val outcome = early ?: result.await()
-                val failure = startFailureMessage(outcome, action.title, port)
+                val overlayPermissionDenied = tavern &&
+                    (outcome as? TermuxCommandOutcome.TermuxError)?.overlayPermissionDenied == true
+                val failure = startFailureMessage(outcome, action, port)
                 val message = when {
+                    overlayPermissionDenied -> TAVERN_OVERLAY_REQUIRED
                     failure != null -> failure
                     outcome == TermuxCommandOutcome.Unconfirmed ->
                         if (proxyStart && _uiState.value.service.online) "反代已启动。" else unconfirmed
@@ -2005,7 +2028,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                finishOperation(id, message)
+                finishOperation(id, message, tavernOverlayPermissionRequired = overlayPermissionDenied)
             } finally {
                 handle.cancelWait()
                 finishVisibleCommand(action, id)
@@ -2016,19 +2039,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         job.start()
     }
 
-    private fun startFailureMessage(outcome: TermuxCommandOutcome?, action: String, proxyPort: Int?): String? = when (outcome) {
+    private fun startFailureMessage(
+        outcome: TermuxCommandOutcome?,
+        action: TermuxAction,
+        proxyPort: Int?
+    ): String? = when (outcome) {
         TermuxCommandOutcome.ExternalAppsDisabled -> EXTERNAL_APPS_DISABLED
         is TermuxCommandOutcome.TermuxError ->
-            "Termux 拒绝执行请求（错误 ${outcome.err}）。请检查 Termux 的上层显示权限和对应会话。"
+            if (action == TermuxAction.START_TAVERN) {
+                "Termux 未能执行酒馆启动请求（错误 ${outcome.err}）。请查看 Termux 酒馆会话。"
+            } else {
+                "Termux 拒绝执行请求（错误 ${outcome.err}）。请检查 Termux 的上层显示权限和对应会话。"
+            }
         is TermuxCommandOutcome.Exited -> when {
             outcome.exitCode == 0 -> null
             proxyPort != null && outcome.exitCode == 98 -> portOccupiedMessage(proxyPort)
             proxyPort != null && outcome.exitCode == 66 -> "找不到反代安装目录。请检查『安装目录』设置。"
             proxyPort != null && outcome.exitCode == 78 -> "无法确认当前监听进程，请检查后重试。"
             proxyPort != null && outcome.exitCode == 79 -> "已请求停止反代，仍无法确认服务已退出。请查看 Termux 停服会话。"
+            outcome.exitCode == 126 && action == TermuxAction.START_TAVERN ->
+                "启动酒馆失败（退出码 126）。请查看 Termux 酒馆会话中的报错。"
             outcome.exitCode == 126 ->
-                "$action 失败（退出码 126）。请检查 Termux 的上层显示权限和对应会话。"
-            else -> "$action 失败（退出码 ${outcome.exitCode}）。请在 Termux 查看对应会话后重试。"
+                "${action.title} 失败（退出码 126）。请检查 Termux 的上层显示权限和对应会话。"
+            else -> "${action.title} 失败（退出码 ${outcome.exitCode}）。请在 Termux 查看对应会话后重试。"
         }
         else -> null
     }
