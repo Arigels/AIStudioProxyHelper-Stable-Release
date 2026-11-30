@@ -1,6 +1,7 @@
 package com.aistudio.proxyhelper.termux
 
 import android.app.Activity
+import android.app.AppOpsManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -59,10 +60,10 @@ object TermuxBridge {
     private const val EXTRA_WORKDIR = "com.termux.RUN_COMMAND_WORKDIR"
     private const val EXTRA_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
     private const val EXTRA_SESSION_ACTION = "com.termux.RUN_COMMAND_SESSION_ACTION"
+    private const val EXTRA_SHELL_NAME = "com.termux.RUN_COMMAND_SHELL_NAME"
     private const val EXTRA_COMMAND_LABEL = "com.termux.RUN_COMMAND_COMMAND_LABEL"
     private const val ACTION_TERMUX_CMD_RESULT = "com.aistudio.proxyhelper.ACTION_TERMUX_CMD_RESULT"
     private const val SCHEME_TERMUX_CMD = "aistudio-termux-cmd"
-    private const val TAVERN_COMMAND_LABEL = "启动酒馆"
 
     private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
     private val receiverRegistered = AtomicBoolean(false)
@@ -156,7 +157,8 @@ object TermuxBridge {
         action: TermuxAction,
         settings: ProxySettings,
         restoreRuntime: Boolean = false,
-        restart: Boolean = false
+        restart: Boolean = false,
+        startId: String? = null
     ): String {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val dirExpr = normalizeDirExpr(settings.installDir)
@@ -228,7 +230,8 @@ object TermuxBridge {
             TermuxAction.ENABLE_EXTERNAL_APPS -> "(set -e; mkdir -p \"\$HOME/.termux\"; cfg=\"\$HOME/.termux/termux.properties\"; src=\"\$cfg\"; [ -f \"\$src\" ] || src=/dev/null; tmp=\$(mktemp \"\$HOME/.termux/termux.properties.XXXXXX\"); trap 'rm -f \"\$tmp\"' EXIT; awk '!/^[[:space:]]*allow-external-apps([[:space:]]*[:=]|[[:space:]]+|\$)/ { print } END { print \"allow-external-apps = true\" }' \"\$src\" > \"\$tmp\"; mv -f \"\$tmp\" \"\$cfg\"; termux-reload-settings)"
 
             TermuxAction.INSTALL_AND_START -> {
-                "$runtime$envExports && $ensureRepoBlock && bash install.sh --start --port $port$proxyFlag"
+                val launch = trackedProxyLaunch("bash install.sh --start --port $port$proxyFlag", port, startId)
+                "$runtime$envExports && $ensureRepoBlock && { $launch; }"
             }
 
             TermuxAction.INSTALL_ONLY -> {
@@ -236,24 +239,15 @@ object TermuxBridge {
             }
 
             TermuxAction.START_SERVICE -> {
-                val stop = if (restart) buildStopByPortBlock(port, ".") + "; " +
-                    "python3 -c " + shellQuote(
-                        "import errno, socket, time\n" +
-                            "for _ in range(20):\n" +
-                            "    with socket.socket() as sock:\n" +
-                            "        sock.settimeout(0.2)\n" +
-                            "        if sock.connect_ex(('127.0.0.1', $port)) == errno.ECONNREFUSED:\n" +
-                            "            raise SystemExit(0)\n" +
-                            "    time.sleep(0.2)\n" +
-                            "raise SystemExit(1)"
-                    ) + " || exit 1; " else ""
-                val core = buildProxyStartCoreBody(envExports, port, restoreRuntime)
+                val stop = if (restart) buildStopByPortBlock(port, ".") + " || exit \$?; " else ""
+                val core = buildProxyStartCoreBody(envExports, port, restoreRuntime, startId)
                 "(cd -- $dirExpr 2>/dev/null || { " +
                     "echo '找不到反代安装目录。请检查『安装目录』设置。' >&2; exit 66; }; " +
                     "$stop$core)"
             }
 
             TermuxAction.STOP_SERVICE -> buildStopByPortBlock(port, dirExpr)
+            TermuxAction.START_TAVERN -> error("酒馆启动需要独立的交互式 Bash 命令")
 
             TermuxAction.UPDATE_AND_REBUILD -> {
                 "repo=$dirExpr; [ -d \"\$repo/.git\" ] && " +
@@ -264,54 +258,191 @@ object TermuxBridge {
         }
     }
 
-    private fun buildStopByPortBlock(port: Int, dirExpr: String): String {
-        val hexPort = "%04X".format(port)
-        return """
-            _stop_unknown() { echo '[停服] 无法确认当前监听进程，请检查后重试。'; exit 78; }
-            _listeners() {
-                if command -v lsof >/dev/null 2>&1; then
-                    lsof -t -nP -iTCP:$port -sTCP:LISTEN 2>/dev/null
-                fi
-                if command -v ss >/dev/null 2>&1; then
-                    ss -H -ltnp 'sport = :$port' 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2
-                fi
-                _inodes=${'$'}(awk 'FNR>1 && ${'$'}4=="0A" {split(${'$'}2,a,":"); if (toupper(a[2])=="$hexPort" && ${'$'}10!="0") print ${'$'}10}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
-                if [ -n "${'$'}_inodes" ]; then
-                    for _proc in /proc/[0-9]*; do
-                        for _fd in "${'$'}_proc"/fd/*; do
-                            _link=${'$'}(readlink -- "${'$'}_fd" 2>/dev/null) || continue
-                            for _inode in ${'$'}_inodes; do
-                                if [ "${'$'}_link" = "socket:[${'$'}_inode]" ]; then
-                                    printf '%s\n' "${'$'}{_proc#/proc/}"
-                                    break 2
-                                fi
-                            done
-                        done
-                    done
-                fi
-            }
-            _repo=${'$'}(cd $dirExpr && pwd -P) || _stop_unknown
-            [ -f "${'$'}_repo/main.py" ] && [ -x "${'$'}_repo/.venv/bin/python" ] || _stop_unknown
-            _pid=${'$'}(_listeners | sort -u)
-            case "${'$'}_pid" in ''|*[!0-9]*) _stop_unknown ;; esac
-            _stat=${'$'}(cat "/proc/${'$'}_pid/stat" 2>/dev/null) || _stop_unknown
-            [ "${'$'}(readlink "/proc/${'$'}_pid/cwd" 2>/dev/null)" = "${'$'}_repo" ] || _stop_unknown
-            _exe=${'$'}(readlink -f "/proc/${'$'}_pid/exe" 2>/dev/null) || _stop_unknown
-            _expected_exe=${'$'}(readlink -f "${'$'}_repo/.venv/bin/python" 2>/dev/null) || _stop_unknown
-            [ "${'$'}_exe" = "${'$'}_expected_exe" ] || _stop_unknown
-            mapfile -d '' -t _argv < "/proc/${'$'}_pid/cmdline" || _stop_unknown
-            case "${'$'}{_argv[0]##*/}" in python|python3|python3.[0-9]*) ;; *) _stop_unknown ;; esac
-            [ "${'$'}{#_argv[@]}" -eq 5 ] &&
-                [ "${'$'}{_argv[1]}" = main.py ] && [ "${'$'}{_argv[2]}" = server ] &&
-                [ "${'$'}{_argv[3]}" = --port ] && [ "${'$'}{_argv[4]}" = "$port" ] || _stop_unknown
-            [ "${'$'}(_listeners | sort -u)" = "${'$'}_pid" ] || _stop_unknown
-            _current_stat=${'$'}(cat "/proc/${'$'}_pid/stat" 2>/dev/null) || _stop_unknown
-            _start_time() { local _fields=${'$'}{1##*) }; set -- ${'$'}_fields; printf '%s' "${'$'}{20}"; }
-            [ -n "${'$'}(_start_time "${'$'}_stat")" ] &&
-                [ "${'$'}(_start_time "${'$'}_stat")" = "${'$'}(_start_time "${'$'}_current_stat")" ] || _stop_unknown
-            kill -TERM "${'$'}_pid" || { echo '[停服] 权限不足或进程已退出。'; exit 1; }
-        """.trimIndent()
-    }
+    private const val PROXY_PROCESS_SCRIPT = """
+        import errno
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        mode, raw_port, repo, *args = sys.argv[1:]
+        port = int(raw_port)
+        repo = os.path.realpath(repo)
+        proc = Path("/proc")
+        cache = Path.home() / ".cache" / "aistudio-proxyhelper"
+        key = hashlib.sha256(os.fsencode(repo)).hexdigest()
+        record = cache / (key + "-" + raw_port + ".json")
+        python = os.path.realpath(os.path.join(repo, ".venv/bin/python"))
+        command = [b"main.py", b"server", b"--port", raw_port.encode()]
+
+        def process_start(pid):
+            try:
+                fields = (proc / str(pid) / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+                return None if fields[0] in (b"Z", b"X") else fields[19]
+            except (OSError, IndexError):
+                return None
+
+        def service_start(pid, token=None):
+            start = process_start(pid)
+            if start is None:
+                return None
+            entry = proc / str(pid)
+            try:
+                argv = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                if (argv[1:] != command or os.readlink(entry / "cwd") != repo
+                        or os.readlink(entry / "exe") != python):
+                    return None
+                if token is not None:
+                    marker = b"AISTUDIO_HELPER_START_ID=" + token.encode()
+                    if marker not in (entry / "environ").read_bytes().split(b"\0"):
+                        return None
+            except OSError:
+                return None
+            return start if process_start(pid) == start else None
+
+        def listen_check():
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    probe.bind(("0.0.0.0", port))
+                except OSError as error:
+                    return True if error.errno == errno.EADDRINUSE else None
+                return False
+
+        def listeners():
+            found = set()
+            for argv, pattern in (
+                (["lsof", "-t", "-nP", "-iTCP:" + raw_port, "-sTCP:LISTEN"], rb"(?m)^([0-9]+)\s*$"),
+                (["ss", "-H", "-ltnp", "sport = :" + raw_port], rb"pid=([0-9]+)"),
+            ):
+                try:
+                    result = subprocess.run(argv, capture_output=True, check=False, timeout=2)
+                    found.update(int(pid) for pid in re.findall(pattern, result.stdout))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            inodes = set()
+            for name in ("tcp", "tcp6"):
+                try:
+                    for row in (proc / "net" / name).read_text().splitlines()[1:]:
+                        fields = row.split()
+                        if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == port:
+                            inodes.add("socket:[" + fields[9] + "]")
+                except OSError:
+                    pass
+            if inodes:
+                for entry in proc.iterdir():
+                    if not entry.name.isdecimal():
+                        continue
+                    try:
+                        for fd in (entry / "fd").iterdir():
+                            try:
+                                if os.readlink(fd) in inodes:
+                                    found.add(int(entry.name))
+                                    break
+                            except OSError:
+                                pass
+                    except OSError:
+                        pass
+            return found
+
+        def watch(parent, token):
+            parent_start = process_start(parent)
+            while parent_start is not None and process_start(parent) == parent_start:
+                for entry in proc.iterdir():
+                    if not entry.name.isdecimal():
+                        continue
+                    pid = int(entry.name)
+                    start = service_start(pid, token)
+                    if start is None:
+                        continue
+                    cache.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(mode="w", dir=cache, delete=False) as output:
+                        json.dump([pid, start.decode(), token], output)
+                    os.replace(output.name, record)
+                    return
+                time.sleep(0.25)
+
+        def stop():
+            unknown = "[停服] 无法确认当前监听进程，请检查后重试。"
+            listening = listen_check()
+            if listening is None:
+                return 78, unknown
+            pid = saved_pid = None
+            start = token = None
+            try:
+                saved_pid, saved_start, saved_token = json.loads(record.read_text())
+                if type(saved_pid) is int and saved_pid > 0 and isinstance(saved_token, str):
+                    start = service_start(saved_pid, saved_token)
+                    if start is not None and start.decode() == saved_start:
+                        pid, token = saved_pid, saved_token
+            except (OSError, ValueError, TypeError):
+                pass
+
+            if not listening and pid is None:
+                return 0, "[停服] 反代已停止。"
+
+            owners = listeners() if listening else set()
+            if pid is None:
+                if len(owners) != 1:
+                    return 78, unknown
+                pid = next(iter(owners))
+                if pid == saved_pid:
+                    return 78, unknown
+                start = service_start(pid)
+            elif owners and owners != {pid}:
+                return 78, unknown
+            if start is None:
+                return 78, unknown
+
+            pidfd = None
+            try:
+                if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                    try:
+                        pidfd = os.pidfd_open(pid)
+                    except OSError as error:
+                        if error.errno not in (errno.ENOSYS, errno.EINVAL, errno.EPERM, errno.EACCES):
+                            raise
+                if token is None and listeners() != {pid}:
+                    return 78, unknown
+                if service_start(pid, token) != start:
+                    return 78, unknown
+                if pidfd is None:
+                    os.kill(pid, signal.SIGTERM)
+                else:
+                    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return 1, "[停服] 未能发送 TERM，请检查会话。"
+            finally:
+                if pidfd is not None:
+                    os.close(pidfd)
+
+            for _ in range(32):
+                if process_start(pid) != start and listen_check() is False:
+                    return 0, "[停服] 反代已停止。"
+                time.sleep(0.25)
+            return 79, "[停服] 已请求停止，仍无法确认反代已退出。"
+
+        if mode == "watch":
+            watch(int(args[0]), args[1])
+        else:
+            code, message = stop()
+            print(message, flush=True)
+            sys.exit(code)
+    """
+
+    private fun buildStopByPortBlock(port: Int, dirExpr: String): String =
+        "if command -v python3 >/dev/null 2>&1; then " +
+            "python3 -c ${shellQuote(PROXY_PROCESS_SCRIPT.trimIndent())} stop $port $dirExpr; " +
+            "else echo '[停服] 无法确认当前监听进程，请检查后重试。'; exit 78; fi"
 
     fun runInTermux(
         context: Context,
@@ -319,7 +450,10 @@ object TermuxBridge {
         settings: ProxySettings,
         requestId: String = ""
     ): TermuxDispatchResult {
-        val command = buildCommand(action, settings, restoreRuntime = true)
+        val command = buildCommand(
+            action, settings, restoreRuntime = true,
+            startId = requestId.takeIf { action == TermuxAction.INSTALL_AND_START && it.isNotEmpty() }
+        )
 
         val script = when (action) {
             TermuxAction.INSTALL_AND_START -> {
@@ -328,12 +462,10 @@ object TermuxBridge {
                 "$signal started >/dev/null; ( $captured ); rc=\$?; " +
                     "$signal \"\$rc\" >/dev/null; exit \"\$rc\""
             }
-            TermuxAction.STOP_SERVICE ->
-                captureOutput(command, operationId = requestId)
             else -> command
         }
 
-        return if (dispatchCommand(context, script, action.runInBackground)) {
+        return if (dispatchCommand(context, script, background = false)) {
             TermuxDispatchResult.SentToTermux
         } else {
             TermuxDispatchResult.DispatchFailed
@@ -347,7 +479,9 @@ object TermuxBridge {
         restart: Boolean = false,
         keepFailureWindow: Boolean = false
     ): TermuxDispatchHandle {
-        val command = buildCommand(TermuxAction.START_SERVICE, settings, restoreRuntime = true, restart = restart)
+        val command = buildCommand(
+            TermuxAction.START_SERVICE, settings, restoreRuntime = true, restart = restart, startId = requestId
+        )
         val script = when {
             restart -> captureOutput(command, operationId = requestId)
             keepFailureWindow ->
@@ -362,8 +496,33 @@ object TermuxBridge {
             arguments = arrayOf("-lc", script),
             requestId = requestId,
             label = TermuxAction.START_SERVICE.title,
-            background = TermuxAction.START_SERVICE.runInBackground
+            background = false
         )
+    }
+
+    fun dispatchProxyStop(context: Context, settings: ProxySettings, requestId: String): TermuxDispatchHandle =
+        dispatchTrackedCommand(
+            context = context,
+            arguments = arrayOf("--noprofile", "--norc", "-c", buildCommand(TermuxAction.STOP_SERVICE, settings)),
+            requestId = requestId,
+            label = TermuxAction.STOP_SERVICE.title,
+            background = false,
+            sessionName = TermuxAction.STOP_SERVICE.title
+        )
+
+    /** null means Android did not expose a definite cross-package permission state. */
+    @Suppress("DEPRECATION")
+    fun termuxOverlayAllowed(context: Context): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+        return runCatching {
+            val uid = context.packageManager.getApplicationInfo(TERMUX_PACKAGE, 0).uid
+            val appOps = context.getSystemService(AppOpsManager::class.java) ?: return null
+            when (appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, uid, TERMUX_PACKAGE)) {
+                AppOpsManager.MODE_ALLOWED -> true
+                AppOpsManager.MODE_IGNORED, AppOpsManager.MODE_ERRORED -> false
+                else -> null
+            }
+        }.getOrNull()
     }
 
     private fun buildEnvExports(settings: ProxySettings, port: Int): String = buildList {
@@ -382,7 +541,8 @@ object TermuxBridge {
     private fun buildProxyStartCoreBody(
         envExports: String,
         port: Int,
-        restoreRuntime: Boolean
+        restoreRuntime: Boolean,
+        startId: String?
     ): String {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val checkPort = shellQuote(
@@ -399,12 +559,23 @@ object TermuxBridge {
                     raise
             """.trimIndent()
         )
+        val start = trackedProxyLaunch("bash start.sh --port $port", port, startId)
         return "if command -v python3 >/dev/null 2>&1; then " +
             "python3 -c $checkPort || { rc=\$?; " +
             "if [ \"\$rc\" -eq 98 ]; then " +
             "echo '反代未启动。端口 $port 已被占用。请确认占用程序后重试。' >&2; fi; " +
             "exit \"\$rc\"; }; fi; " +
-            "$runtime$envExports && bash start.sh --port $port"
+            "$runtime$envExports && { $start; }"
+    }
+
+    private fun trackedProxyLaunch(command: String, port: Int, startId: String?): String {
+        if (startId == null) return command
+        val token = shellQuote(startId)
+        val watcher = shellQuote(PROXY_PROCESS_SCRIPT.trimIndent())
+        // Keep the service in the foreground. The watcher records the Python child after uv starts it.
+        return "if command -v python3 >/dev/null 2>&1; then _helper_parent=\$BASHPID; " +
+            "python3 -c $watcher watch $port \"\$PWD\" \"\$_helper_parent\" $token </dev/null >/dev/null 2>&1 & fi; " +
+            "AISTUDIO_HELPER_START_ID=$token $command"
     }
 
     fun copyAndOpenTermux(
@@ -482,7 +653,7 @@ object TermuxBridge {
             context = context,
             arguments = arrayOf("-ic", commandSnapshot),
             requestId = requestId,
-            label = TAVERN_COMMAND_LABEL,
+            label = TermuxAction.START_TAVERN.title,
             background = false
         )
 
@@ -500,7 +671,8 @@ object TermuxBridge {
         arguments: Array<String>,
         requestId: String,
         label: String?,
-        background: Boolean = true
+        background: Boolean = true,
+        sessionName: String? = null
     ): TermuxDispatchHandle {
         val app = context.applicationContext
         ensureCommandResultReceiverRegistered(app)
@@ -525,6 +697,7 @@ object TermuxBridge {
             putExtra(EXTRA_BACKGROUND, background)
             putExtra(EXTRA_SESSION_ACTION, if (background) "2" else "0")
             if (label != null) putExtra(EXTRA_COMMAND_LABEL, label)
+            if (sessionName != null) putExtra(EXTRA_SHELL_NAME, sessionName)
             putExtra(EXTRA_PENDING_INTENT, callback)
         }
         val started = runCatching {

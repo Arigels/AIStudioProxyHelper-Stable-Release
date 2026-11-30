@@ -158,16 +158,19 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_TAB)
         }
         val deploy = intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested
-        val start = intent.getBooleanExtra(EXTRA_START_SERVICE, false)
         val action = when {
             deploy -> TermuxAction.INSTALL_AND_START
-            start -> TermuxAction.START_SERVICE
+            OverlayState.consumeStartRequest(TermuxAction.START_SERVICE, intent.getStringExtra(EXTRA_START_SERVICE)) ->
+                TermuxAction.START_SERVICE
+            OverlayState.consumeStartRequest(TermuxAction.START_TAVERN, intent.getStringExtra(EXTRA_START_TAVERN)) ->
+                TermuxAction.START_TAVERN
             else -> return
         }
         appViewModel.queueOverlayRequest(action)
         if (deploy) OverlayState.deployRequested = false
         intent.removeExtra(EXTRA_DEPLOY_NOW)
         intent.removeExtra(EXTRA_START_SERVICE)
+        intent.removeExtra(EXTRA_START_TAVERN)
         requestedTab = TAB_SETUP
     }
 
@@ -183,6 +186,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_TAB = "extra_tab"
         const val EXTRA_DEPLOY_NOW = "extra_deploy_now"
         const val EXTRA_START_SERVICE = "extra_start_service"
+        const val EXTRA_START_TAVERN = "extra_start_tavern"
     }
 }
 
@@ -511,7 +515,13 @@ private fun AIStudioProxyApp(
                 }
             },
             confirmButton = {
-                Button(onClick = { viewModel.stopServiceForNetworkRisk() }) {
+                Button(onClick = {
+                    when (viewModel.stopServiceForNetworkRisk()) {
+                        TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
+                        TermuxActionHandoff.NEEDS_INSTALL -> openOrDownloadTermux()
+                        else -> Unit
+                    }
+                }) {
                     Text("立即关闭反代")
                 }
             },
@@ -613,13 +623,6 @@ private fun AIStudioProxyApp(
                         },
                         onSaveTavernCommand = viewModel::saveTavernCommand,
                         onClearTavernCommand = viewModel::clearTavernCommand,
-                        onLaunchTavernAndProxy = {
-                            when (viewModel.launchTavernAndProxy()) {
-                                TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
-                                TermuxActionHandoff.NEEDS_INSTALL -> openOrDownloadTermux()
-                                else -> Unit
-                            }
-                        },
                         onToggleOverlay = viewModel::toggleOverlay,
                         onOpenSecurityKeys = { viewModel.openSecurityKeyDialog(fromNetworkAlert = false) },
                         onDeleteApiKey = viewModel::deleteApiKey

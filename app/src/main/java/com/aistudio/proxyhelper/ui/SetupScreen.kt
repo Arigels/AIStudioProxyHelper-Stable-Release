@@ -107,7 +107,6 @@ fun SetupScreen(
     onAiAssist: () -> Unit,
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
-    onLaunchTavernAndProxy: () -> Unit,
     onToggleOverlay: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit
@@ -116,7 +115,8 @@ fun SetupScreen(
     val env = uiState.environment
     fun triggerAction(action: TermuxAction) {
         when {
-            action == TermuxAction.START_SERVICE -> onExecuteAction(action)
+            action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE ||
+                action == TermuxAction.START_TAVERN -> onExecuteAction(action)
             !env.termuxInstalled -> onOpenTermux()
             !env.termuxRunCommandGranted -> onRequestTermuxPermission()
             else -> onExecuteAction(action)
@@ -145,7 +145,7 @@ fun SetupScreen(
             uiState = uiState,
             onSaveTavernCommand = onSaveTavernCommand,
             onClearTavernCommand = onClearTavernCommand,
-            onLaunchTavernAndProxy = onLaunchTavernAndProxy,
+            onOpenTermux = onOpenTermux,
             onProxyAction = ::triggerAction,
             onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
@@ -179,6 +179,7 @@ fun SetupScreen(
         PrimaryActionCard(
             uiState = uiState,
             onUpdate = { triggerAction(TermuxAction.UPDATE_AND_REBUILD) },
+            onDeploy = { triggerAction(TermuxAction.INSTALL_AND_START) },
             onRequestTermuxPermission = onRequestTermuxPermission,
             onConfigureTermux = onConfigureTermux,
             onEndDeploy = onEndDeploy,
@@ -299,6 +300,7 @@ private fun OverlayToggleCard(
 private fun PrimaryActionCard(
     uiState: MainUiState,
     onUpdate: () -> Unit,
+    onDeploy: () -> Unit,
     onRequestTermuxPermission: () -> Unit,
     onConfigureTermux: () -> Unit,
     onEndDeploy: () -> Unit,
@@ -426,6 +428,20 @@ private fun PrimaryActionCard(
             if (dependencySetup == null && (uiState.deploying || !service.online && !deployed)) {
                 if (deploymentFeedback.isBlank()) {
                     Text("点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。")
+                }
+                if (!uiState.deploying && !uiState.hasDeployed) {
+                    Button(
+                        onClick = onDeploy,
+                        enabled = service.health == ProxyHealthState.CONFIRMED_OFFLINE &&
+                            uiState.activeProxyAction == null && uiState.visibleProxyStartId == null &&
+                            !uiState.applyingTermuxPermission && !uiState.checkingTermux &&
+                            (!uiState.environment.termuxRunCommandGranted ||
+                                uiState.termuxExternalCall == TermuxExternalCallState.READY),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("一键部署反代")
+                    }
                 }
                 if (uiState.deploying) {
                     OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
@@ -736,11 +752,10 @@ private fun RestartProxyCard(
     uiState: MainUiState,
     onSaveTavernCommand: (String) -> Boolean,
     onClearTavernCommand: () -> Unit,
-    onLaunchTavernAndProxy: () -> Unit,
+    onOpenTermux: () -> Unit,
     onProxyAction: (TermuxAction) -> Unit,
     onCopyProxyStart: () -> Unit
 ) {
-    val context = LocalContext.current
     val savedCommand = uiState.tavernStartCommand
     var isEditing by rememberSaveable { mutableStateOf(false) }
     var draftCommand by rememberSaveable(savedCommand) { mutableStateOf(savedCommand) }
@@ -910,51 +925,45 @@ private fun RestartProxyCard(
             }
 
             val health = uiState.service.health
-            val canStartExisting = uiState.deploySucceeded || uiState.hasDeployed ||
-                health == ProxyHealthState.UNKNOWN || health == ProxyHealthState.PORT_CONFLICT
-            if (canStartExisting) {
-                Button(
-                    onClick = onLaunchTavernAndProxy,
-                    enabled = !isEditing && uiState.activeProxyAction == null && !uiState.deploying &&
-                        uiState.dependencySetup == null && !uiState.applyingTermuxPermission,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("启动酒馆和反代")
-                }
-                uiState.tavernOperation?.let { Text(it.result, style = MaterialTheme.typography.bodySmall) }
+            OutlinedButton(
+                onClick = onOpenTermux,
+                enabled = uiState.environment.termuxInstalled,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("打开 Termux")
+            }
+            Button(
+                onClick = { onProxyAction(TermuxAction.START_TAVERN) },
+                enabled = !isEditing && !uiState.tavernStartPending && !uiState.deploying &&
+                    uiState.dependencySetup == null && !uiState.applyingTermuxPermission,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(if (uiState.tavernStartPending) "启动中…" else "启动酒馆")
+            }
+            uiState.tavernOperation?.result?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
             }
 
-            val action = when {
-                health == ProxyHealthState.ONLINE -> TermuxAction.STOP_SERVICE
-                canStartExisting -> TermuxAction.START_SERVICE
-                else -> TermuxAction.INSTALL_AND_START
+            val action = if (health == ProxyHealthState.ONLINE) TermuxAction.STOP_SERVICE else TermuxAction.START_SERVICE
+            val label = when {
+                uiState.activeProxyAction == TermuxAction.STOP_SERVICE -> "停止中…"
+                uiState.activeProxyAction != null || uiState.visibleProxyStartId != null -> "启动中…"
+                else -> action.title
             }
-            val label = when (uiState.activeProxyAction) {
-                TermuxAction.STOP_SERVICE -> "停止中…"
-                TermuxAction.START_SERVICE, TermuxAction.INSTALL_AND_START -> "启动中…"
-                else -> when {
-                    uiState.visibleProxyStartId != null -> "启动中…"
-                    action == TermuxAction.STOP_SERVICE -> "停止反代"
-                    action == TermuxAction.START_SERVICE -> "启动反代"
-                    else -> "一键部署反代"
-                }
-            }
-            val canControl = health == ProxyHealthState.ONLINE || health == ProxyHealthState.CONFIRMED_OFFLINE
             Button(
                 onClick = { onProxyAction(action) },
                 enabled = !uiState.deploying && uiState.activeProxyAction == null &&
-                    uiState.dependencySetup == null && !uiState.applyingTermuxPermission &&
-                    (action == TermuxAction.START_SERVICE ||
-                        (canControl && !uiState.checkingTermux &&
-                            (!uiState.environment.termuxRunCommandGranted ||
-                                uiState.termuxExternalCall == TermuxExternalCallState.READY))),
+                    uiState.visibleProxyStartId == null && uiState.dependencySetup == null &&
+                    !uiState.applyingTermuxPermission,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(label)
             }
-            uiState.proxyOperation?.let { Text(it.result, style = MaterialTheme.typography.bodySmall) }
+            uiState.proxyOperation?.result?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
+            }
             OutlinedButton(
                 onClick = onCopyProxyStart,
                 modifier = Modifier.fillMaxWidth()
@@ -978,14 +987,6 @@ private fun RestartProxyCard(
                 }
             }
 
-            TextButton(
-                onClick = { TermuxBridge.openTermux(context) },
-                modifier = Modifier.align(Alignment.End)
-            ) {
-                Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("打开 Termux")
-            }
         }
     }
 }

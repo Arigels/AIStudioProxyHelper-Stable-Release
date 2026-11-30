@@ -230,8 +230,7 @@ data class PublicNetworkRisk(
 
 enum class TermuxAction(
     val title: String,
-    val subtitle: String,
-    val runInBackground: Boolean = false
+    val subtitle: String
 ) {
     INSTALL_AND_START(
         title = "一键部署反代",
@@ -245,10 +244,13 @@ enum class TermuxAction(
         title = "启动反代",
         subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器"
     ),
+    START_TAVERN(
+        title = "启动酒馆",
+        subtitle = "在独立的 Termux 会话中执行已保存的酒馆指令"
+    ),
     STOP_SERVICE(
         title = "停止反代",
-        subtitle = "结束后台运行中的 aistudio-api 进程",
-        runInBackground = true
+        subtitle = "在独立的 Termux 会话中确认并停止 aistudio-api"
     ),
     UPDATE_AND_REBUILD(
         title = "拉取更新并重编引擎",
