@@ -226,8 +226,7 @@ enum class TermuxAction(
     ),
     START_SERVICE(
         title = "启动反代",
-        subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器",
-        runInBackground = true
+        subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器"
     ),
     STOP_SERVICE(
         title = "停止反代",

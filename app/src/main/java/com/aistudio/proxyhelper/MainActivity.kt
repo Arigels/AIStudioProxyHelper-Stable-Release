@@ -246,19 +246,18 @@ private fun AIStudioProxyApp(
     var awaitingTermuxPermissionSettings by rememberSaveable { mutableStateOf(false) }
     val termuxPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) {
-        viewModel.checkTermuxExternalCall()
-        viewModel.setTermuxPermissionRequest(false)
+    ) { granted ->
+        viewModel.completeTermuxPermissionRequest(granted)
     }
 
     val requestTermuxPermission: () -> Unit = request@{
         val permissionState = viewModel.uiState.value
-        if (permissionState.applyingTermuxPermission || permissionState.checkingTermux) return@request
+        if (permissionState.applyingTermuxPermission) return@request
         val environment = viewModel.refreshEnvironment()
         when {
             !environment.termuxInstalled ->
                 Toast.makeText(context, "请先下载并安装 Termux。", Toast.LENGTH_LONG).show()
-            environment.termuxRunCommandGranted -> viewModel.checkTermuxExternalCall()
+            environment.termuxRunCommandGranted -> viewModel.completeTermuxPermissionRequest(granted = true)
             else -> {
                 viewModel.setTermuxPermissionRequest(true)
                 if (!permissionPrefs.getBoolean("termux_permission_requested", false) ||
@@ -267,7 +266,7 @@ private fun AIStudioProxyApp(
                     runCatching { termuxPermLauncher.launch(TermuxBridge.PERMISSION_RUN_COMMAND) }
                         .onSuccess { permissionPrefs.edit().putBoolean("termux_permission_requested", true).apply() }
                         .onFailure {
-                            viewModel.setTermuxPermissionRequest(false)
+                            viewModel.completeTermuxPermissionRequest(granted = false)
                             viewModel.showMessage(permissionHint)
                         }
                 } else {
@@ -314,10 +313,11 @@ private fun AIStudioProxyApp(
                         OverlayService.start(context)
                     }
                 }
-                viewModel.checkTermuxExternalCall()
                 if (awaitingTermuxPermissionSettings) {
                     awaitingTermuxPermissionSettings = false
-                    viewModel.setTermuxPermissionRequest(false)
+                    viewModel.completeTermuxPermissionRequest(viewModel.refreshEnvironment().termuxRunCommandGranted)
+                } else {
+                    viewModel.checkTermuxExternalCall()
                 }
                 viewModel.refreshServiceStatus(silent = true)
                 overlayRequestsResumed = true
@@ -583,7 +583,13 @@ private fun AIStudioProxyApp(
                         onContinueDependencySetup = viewModel::continueDependencySetup,
                         onRefreshStatus = { viewModel.refreshServiceStatus(silent = false) },
                         onSaveSettings = viewModel::saveSettings,
-                        onExecuteAction = viewModel::executeTermuxAction,
+                        onExecuteAction = { action ->
+                            when (viewModel.executeTermuxAction(action)) {
+                                TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
+                                TermuxActionHandoff.NEEDS_INSTALL -> openOrDownloadTermux()
+                                else -> Unit
+                            }
+                        },
                         onCopyActionCommand = viewModel::copyActionCommand,
                         onCopyText = viewModel::copyText,
                         onOpenConsole = {
@@ -599,7 +605,13 @@ private fun AIStudioProxyApp(
                         },
                         onSaveTavernCommand = viewModel::saveTavernCommand,
                         onClearTavernCommand = viewModel::clearTavernCommand,
-                        onLaunchTavernAndProxy = viewModel::launchTavernAndProxy,
+                        onLaunchTavernAndProxy = {
+                            when (viewModel.launchTavernAndProxy()) {
+                                TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
+                                TermuxActionHandoff.NEEDS_INSTALL -> openOrDownloadTermux()
+                                else -> Unit
+                            }
+                        },
                         onToggleOverlay = viewModel::toggleOverlay,
                         onOpenSecurityKeys = { viewModel.openSecurityKeyDialog(fromNetworkAlert = false) },
                         onDeleteApiKey = viewModel::deleteApiKey

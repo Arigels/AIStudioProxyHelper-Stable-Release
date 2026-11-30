@@ -1368,13 +1368,15 @@ class OverlayService : Service() {
         }
     }
 
-    /** 悬浮窗直接拉起反代服务（部署完成但服务停了时使用） */
+    /** 已部署服务的启动请求由前台 App 接手并接续授权。 */
     private fun startServiceFromOverlay() {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra(MainActivity.EXTRA_START_SERVICE, true)
         }
-        runCatching { startActivity(intent) }
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "请打开反代助手，在反代页启动反代。", Toast.LENGTH_LONG).show()
+        }
     }
 
     /** 使用已回传的 Termux 日志、服务状态和用户选中的 AI 书签。 */

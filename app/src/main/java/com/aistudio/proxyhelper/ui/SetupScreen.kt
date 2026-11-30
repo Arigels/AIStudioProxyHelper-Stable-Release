@@ -119,6 +119,7 @@ fun SetupScreen(
     var selectedOutputId by rememberSaveable { mutableStateOf<String?>(null) }
     fun triggerAction(action: TermuxAction) {
         when {
+            action == TermuxAction.START_SERVICE -> onExecuteAction(action)
             !env.termuxInstalled -> onOpenTermux()
             !env.termuxRunCommandGranted -> onRequestTermuxPermission()
             else -> onExecuteAction(action)
@@ -149,7 +150,7 @@ fun SetupScreen(
             onClearTavernCommand = onClearTavernCommand,
             onLaunchTavernAndProxy = onLaunchTavernAndProxy,
             onProxyAction = ::triggerAction,
-            onViewOutput = { selectedOutputId = it }
+            onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
         RecentOperationOutput(uiState, selectedOutputId) { selectedOutputId = it }
         if (uiState.clientConnectionConfirmed) {
@@ -722,10 +723,6 @@ private fun AdvancedSettingsCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("复制部署命令")
                     }
-                    OutlinedButton(
-                        onClick = { onCopyActionCommand(TermuxAction.START_SERVICE) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("复制启动命令") }
                     TextButton(
                         onClick = { TermuxBridge.openTermux(context) },
                         modifier = Modifier.align(Alignment.End)
@@ -804,7 +801,7 @@ private fun RestartProxyCard(
     onClearTavernCommand: () -> Unit,
     onLaunchTavernAndProxy: () -> Unit,
     onProxyAction: (TermuxAction) -> Unit,
-    onViewOutput: (String) -> Unit
+    onCopyProxyStart: () -> Unit
 ) {
     val context = LocalContext.current
     val savedCommand = uiState.tavernStartCommand
@@ -913,7 +910,7 @@ private fun RestartProxyCard(
                                 isEditing = false
                             }
                         },
-                        enabled = draftCommand.isNotBlank() && !uiState.tavernLaunchBusy,
+                        enabled = draftCommand.isNotBlank(),
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -926,7 +923,6 @@ private fun RestartProxyCard(
                                 showTooLongError = false
                                 isEditing = false
                             },
-                            enabled = !uiState.tavernLaunchBusy,
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text("取消修改")
@@ -961,7 +957,6 @@ private fun RestartProxyCard(
                             showTooLongError = false
                             isEditing = true
                         },
-                        enabled = !uiState.tavernLaunchBusy,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -969,7 +964,6 @@ private fun RestartProxyCard(
                     }
                     OutlinedButton(
                         onClick = { showClearConfirm = true },
-                        enabled = !uiState.tavernLaunchBusy,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -978,21 +972,14 @@ private fun RestartProxyCard(
                 }
             }
 
-            if (savedCommand.isNotEmpty() && uiState.deploySucceeded && uiState.statusLoaded) {
+            if (uiState.deploySucceeded || uiState.hasDeployed) {
                 Button(
                     onClick = onLaunchTavernAndProxy,
-                    enabled = !isEditing && !uiState.tavernLaunchBusy && uiState.activeProxyAction == null && !uiState.deploying,
+                    enabled = !isEditing && uiState.activeProxyAction == null && !uiState.deploying &&
+                        uiState.dependencySetup == null && !uiState.applyingTermuxPermission,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    if (uiState.tavernLaunchBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
                     Text("启动酒馆和反代")
                 }
             }
@@ -1015,15 +1002,22 @@ private fun RestartProxyCard(
             val canControl = health == ProxyHealthState.ONLINE || health == ProxyHealthState.CONFIRMED_OFFLINE
             Button(
                 onClick = { onProxyAction(action) },
-                enabled = canControl && !uiState.deploying && !uiState.checkingTermux &&
-                    uiState.activeProxyAction == null && !uiState.tavernLaunchBusy &&
+                enabled = !uiState.deploying && uiState.activeProxyAction == null &&
                     uiState.dependencySetup == null && !uiState.applyingTermuxPermission &&
-                    (!uiState.environment.termuxRunCommandGranted ||
-                        uiState.termuxExternalCall == TermuxExternalCallState.READY),
+                    (action == TermuxAction.START_SERVICE ||
+                        (canControl && !uiState.checkingTermux &&
+                            (!uiState.environment.termuxRunCommandGranted ||
+                                uiState.termuxExternalCall == TermuxExternalCallState.READY))),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(label)
+            }
+            OutlinedButton(
+                onClick = onCopyProxyStart,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("复制启动反代命令")
             }
             val healthMessage = when {
                 !uiState.statusLoaded -> "正在确认反代状态…"
@@ -1033,41 +1027,14 @@ private fun RestartProxyCard(
             }
             if (healthMessage != null) Text(healthMessage, style = MaterialTheme.typography.bodySmall)
 
-            uiState.tavernStatusText?.let { statusText ->
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp)
-                    )
+            val launchResults = listOfNotNull(uiState.proxyStartOutputId, uiState.tavernOutputId)
+            launchResults.forEach { id ->
+                uiState.operations.firstOrNull { it.id == id }?.let { operation ->
+                    operation.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    if (operation.failed && operation.exitCode != null) {
+                        Text("退出码 ${operation.exitCode}，请在 Termux 查看会话输出。", style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-            }
-
-            val tavernFailureId = uiState.operations.firstOrNull { it.id == uiState.tavernOutputId && it.failed }?.id
-            if (tavernFailureId != null) {
-                TextButton(onClick = { onViewOutput(tavernFailureId) }) { Text("查看本次输出") }
-            }
-
-            uiState.proxyLaunchStatusText?.let { proxyStatusText ->
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = proxyStatusText,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-            val proxyFailureId = uiState.operations.firstOrNull { it.id == uiState.tavernProxyOutputId && it.failed }?.id
-            if (proxyFailureId != null) {
-                TextButton(onClick = { onViewOutput(proxyFailureId) }) { Text("查看本次输出") }
             }
 
             if (isConfirmedOffline) {

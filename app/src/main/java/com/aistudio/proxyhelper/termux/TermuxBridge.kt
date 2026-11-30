@@ -34,13 +34,13 @@ enum class TermuxDependencyCommand(val shellCommand: String) {
 }
 
 sealed class TermuxCommandOutcome {
-    data class Exited(val exitCode: Int, val tavernBusy: Boolean = false) : TermuxCommandOutcome()
+    data class Exited(val exitCode: Int) : TermuxCommandOutcome()
     data object ExternalAppsDisabled : TermuxCommandOutcome()
     data class TermuxError(val err: Int, val message: String) : TermuxCommandOutcome()
     data object Unconfirmed : TermuxCommandOutcome()
 }
 
-data class TavernDispatchHandle(
+data class TermuxDispatchHandle(
     val dispatched: Boolean,
     val result: Deferred<TermuxCommandOutcome>? = null,
     val cancelWait: () -> Unit = {}
@@ -62,23 +62,6 @@ object TermuxBridge {
     private const val ACTION_TERMUX_CMD_RESULT = "com.aistudio.proxyhelper.ACTION_TERMUX_CMD_RESULT"
     private const val SCHEME_TERMUX_CMD = "aistudio-termux-cmd"
     private const val TAVERN_COMMAND_LABEL = "启动酒馆"
-
-    private val TAVERN_START_SCRIPT = """
-        umask 077
-        command -v flock >/dev/null 2>&1 || exit 70
-        state="${'$'}HOME/.local/state/aistudio-proxy-helper"
-        mkdir -p -- "${'$'}state" || exit 70
-        exec 9>"${'$'}state/tavern-start.lock" || exit 70
-        flock -n -E 75 9
-        lock_result=${'$'}?
-        if [ "${'$'}lock_result" -eq 75 ]; then
-            printf '%s\n' ASPH_TAVERN_BUSY
-            exit 75
-        fi
-        [ "${'$'}lock_result" -eq 0 ] || exit 70
-        "${'$'}PREFIX/bin/bash" -ic "${'$'}1" </dev/null >&2 9>&-
-        exit "${'$'}?"
-    """.trimIndent()
 
     private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
     private val receiverRegistered = AtomicBoolean(false)
@@ -102,9 +85,7 @@ object TermuxBridge {
                         TermuxCommandOutcome.TermuxError(err, errmsg)
                     }
                 }
-                exitCode != null -> TermuxCommandOutcome.Exited(
-                    exitCode, exitCode == 75 && result.getString("stdout").orEmpty().trim() == "ASPH_TAVERN_BUSY"
-                )
+                exitCode != null -> TermuxCommandOutcome.Exited(exitCode)
                 else -> TermuxCommandOutcome.Unconfirmed
             }
             deferred.complete(outcome)
@@ -251,7 +232,7 @@ object TermuxBridge {
             }
 
             TermuxAction.START_SERVICE -> {
-                val stop = if (restart) buildStopByPortBlock(port, dirExpr) + "; " +
+                val stop = if (restart) buildStopByPortBlock(port, ".") + "; " +
                     "python3 -c " + shellQuote(
                         "import errno, socket, time\n" +
                             "for _ in range(20):\n" +
@@ -262,8 +243,10 @@ object TermuxBridge {
                             "    time.sleep(0.2)\n" +
                             "raise SystemExit(1)"
                     ) + " || exit 1; " else ""
-                "[ -d $dirExpr ] || exit 1; $stop" +
-                    buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime)
+                val core = buildProxyStartCoreBody(envExports, port, restoreRuntime)
+                "(cd -- $dirExpr 2>/dev/null || { " +
+                    "echo '找不到反代安装目录。请检查『安装目录』设置。' >&2; exit 66; }; " +
+                    "$stop$core)"
             }
 
             TermuxAction.STOP_SERVICE -> buildStopByPortBlock(port, dirExpr)
@@ -330,10 +313,9 @@ object TermuxBridge {
         context: Context,
         action: TermuxAction,
         settings: ProxySettings,
-        requestId: String = "",
-        restart: Boolean = false
+        requestId: String = ""
     ): TermuxDispatchResult {
-        val command = buildCommand(action, settings, restoreRuntime = true, restart = restart)
+        val command = buildCommand(action, settings, restoreRuntime = true)
 
         val script = when (action) {
             TermuxAction.INSTALL_AND_START -> {
@@ -342,7 +324,7 @@ object TermuxBridge {
                 "$signal started >/dev/null; ( $captured ); rc=\$?; " +
                     "$signal \"\$rc\" >/dev/null; exit \"\$rc\""
             }
-            TermuxAction.START_SERVICE, TermuxAction.STOP_SERVICE ->
+            TermuxAction.STOP_SERVICE ->
                 captureOutput(command, operationId = requestId)
             else -> command
         }
@@ -354,26 +336,20 @@ object TermuxBridge {
         }
     }
 
-    /**
-     * 非破坏性反代启动路径：复用启动核心与 B03 保活注入，不执行按端口/进程名停服清理，
-     * 并在后台执行以免抢占当前反代页。
-     */
-    fun startProxyWithoutStop(
+    fun dispatchProxyStart(
         context: Context,
         settings: ProxySettings,
-        operationId: String
-    ): TermuxDispatchResult {
-        val dirExpr = normalizeDirExpr(settings.installDir)
-        val port = settings.port.coerceIn(1024, 65535)
-        val envExports = buildEnvExports(settings, port)
-        val core = "[ -d $dirExpr ] || exit 1; " +
-            buildProxyStartCoreBody(dirExpr, envExports, port, restoreRuntime = true)
-        val script = captureOutput(core, operationId = operationId)
-        return if (dispatchCommand(context, script, background = true)) {
-            TermuxDispatchResult.SentToTermux
-        } else {
-            TermuxDispatchResult.DispatchFailed
-        }
+        requestId: String,
+        restart: Boolean = false
+    ): TermuxDispatchHandle {
+        val command = buildCommand(TermuxAction.START_SERVICE, settings, restoreRuntime = true, restart = restart)
+        return dispatchTrackedCommand(
+            context = context,
+            arguments = arrayOf("-lc", if (restart) captureOutput(command, operationId = requestId) else command),
+            requestId = requestId,
+            label = TermuxAction.START_SERVICE.title,
+            background = TermuxAction.START_SERVICE.runInBackground
+        )
     }
 
     private fun buildEnvExports(settings: ProxySettings, port: Int): String = buildList {
@@ -390,13 +366,31 @@ object TermuxBridge {
     }.joinToString(" && ")
 
     private fun buildProxyStartCoreBody(
-        dirExpr: String,
         envExports: String,
         port: Int,
         restoreRuntime: Boolean
     ): String {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
-        return "${runtime}cd $dirExpr && $envExports && bash start.sh --port $port"
+        val checkPort = shellQuote(
+            """
+            import errno, socket, sys
+
+            with socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    listener.bind(("0.0.0.0", $port))
+                except OSError as error:
+                    if error.errno == errno.EADDRINUSE:
+                        sys.exit(98)
+                    raise
+            """.trimIndent()
+        )
+        return "if command -v python3 >/dev/null 2>&1; then " +
+            "python3 -c $checkPort || { rc=\$?; " +
+            "if [ \"\$rc\" -eq 98 ]; then " +
+            "echo '反代未启动。端口 $port 已被占用。请确认占用程序后重试。' >&2; fi; " +
+            "exit \"\$rc\"; }; fi; " +
+            "$runtime$envExports && bash start.sh --port $port"
     }
 
     fun copyAndOpenTermux(
@@ -462,7 +456,7 @@ object TermuxBridge {
     }
 
     /** 发一次环境探测；返回带回调句柄，既支持 B01 日志回传也可快速识别 allow-external-apps 拒绝。 */
-    fun runEnvProbeWithStatus(context: Context, requestId: String): TavernDispatchHandle {
+    fun runEnvProbeWithStatus(context: Context, requestId: String): TermuxDispatchHandle {
         val wrapped = "($ENV_PROBE_BODY) | curl --noproxy '*' -fsS -m 4 --data-binary @- " +
             "http://127.0.0.1:8099/probe/$requestId"
         return dispatchTrackedCommand(
@@ -477,20 +471,16 @@ object TermuxBridge {
         context: Context,
         commandSnapshot: String,
         requestId: String
-    ): TavernDispatchHandle {
-        return dispatchTrackedCommand(
+    ): TermuxDispatchHandle =
+        dispatchTrackedCommand(
             context = context,
-            arguments = arrayOf(
-                "--noprofile", "--norc", "-c",
-                captureOutput(TAVERN_START_SCRIPT, operationId = requestId, privateDiagnostics = true),
-                "b02-tavern", commandSnapshot
-            ),
+            arguments = arrayOf("-ic", commandSnapshot),
             requestId = requestId,
-            label = TAVERN_COMMAND_LABEL
+            label = TAVERN_COMMAND_LABEL,
+            background = false
         )
-    }
 
-    fun dispatchDependencyCommand(context: Context, command: TermuxDependencyCommand): TavernDispatchHandle =
+    fun dispatchDependencyCommand(context: Context, command: TermuxDependencyCommand): TermuxDispatchHandle =
         dispatchTrackedCommand(
             context = context,
             arguments = arrayOf("--noprofile", "--norc", "-c", command.shellCommand),
@@ -505,7 +495,7 @@ object TermuxBridge {
         requestId: String,
         label: String?,
         background: Boolean = true
-    ): TavernDispatchHandle {
+    ): TermuxDispatchHandle {
         val app = context.applicationContext
         ensureCommandResultReceiverRegistered(app)
         val deferred = CompletableDeferred<TermuxCommandOutcome>()
@@ -538,9 +528,9 @@ object TermuxBridge {
         if (!started) {
             pendingCommandResults.remove(requestId)
             callback.cancel()
-            return TavernDispatchHandle(dispatched = false)
+            return TermuxDispatchHandle(dispatched = false)
         }
-        return TavernDispatchHandle(
+        return TermuxDispatchHandle(
             dispatched = true,
             result = deferred,
             cancelWait = {
