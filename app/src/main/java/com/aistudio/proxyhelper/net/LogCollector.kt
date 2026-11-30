@@ -12,8 +12,6 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 极简本地日志收集器：只监听 127.0.0.1，供 Termux 里的命令用 curl 回传输出。
@@ -32,8 +30,6 @@ object LogCollector {
     private val lines = Collections.synchronizedList(ArrayList<String>())
     private val termuxLines = ArrayDeque<String>()
     private val operations = linkedMapOf<String, OperationOutput>()
-    private val _operationOutputs = MutableStateFlow<Map<String, OperationOutput>>(emptyMap())
-    val operationOutputs = _operationOutputs.asStateFlow()
     private val diagnostics = mapOf(
         "permission" to "Termux 报告权限不足。",
         "port" to "Termux 报告端口已占用。",
@@ -49,7 +45,6 @@ object LogCollector {
     fun beginOperation(id: String) = synchronized(operations) {
         operations[id] = OperationOutput()
         while (operations.size > 12) operations.remove(operations.keys.first())
-        _operationOutputs.value = operations.toMap()
     }
 
     fun operationOutput(id: String): OperationOutput? = synchronized(operations) { operations[id] }
@@ -65,7 +60,6 @@ object LogCollector {
                 }
                 else -> return
             }
-            _operationOutputs.value = operations.toMap()
         }
     }
 

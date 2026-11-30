@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.data.AccountSummary
@@ -65,6 +66,8 @@ import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
+import com.aistudio.proxyhelper.data.ServiceStatus
+import com.aistudio.proxyhelper.data.TavernRecordsAvailability
 import com.aistudio.proxyhelper.overlay.OverlayState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -113,6 +116,8 @@ fun AccountsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        TavernRecentRecords(uiState.service)
+
         val lastFinding = uiState.lastError
         val lastFindingAt = uiState.lastErrorAt
         if (lastFinding != null && lastFindingAt != null && lastFindingAt > 0L) {
@@ -179,6 +184,78 @@ fun AccountsScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun TavernRecentRecords(service: ServiceStatus) {
+    val records = service.tavernRecentRequests
+    val message = when (service.tavernRecordsAvailability) {
+        TavernRecordsAvailability.UNAVAILABLE -> "暂无法读取酒馆请求记录"
+        TavernRecordsAvailability.UNSUPPORTED -> "当前反代版本暂不支持查看酒馆请求记录"
+        TavernRecordsAvailability.AVAILABLE -> if (records.isEmpty()) "暂无酒馆请求记录" else null
+    }
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "最近记录",
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            TavernRecordRow(listOf("时间", "输入", "输出", "用时"), header = true)
+            HorizontalDivider()
+            if (message != null) {
+                Text(message, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+            } else {
+                val formatter = SimpleDateFormat("yyyy/MM/dd/HH:mm", Locale.ROOT)
+                records.forEach { record ->
+                    TavernRecordRow(
+                        listOf(
+                            formatter.format(Date(record.completedAtMs)),
+                            record.inputTokens?.toString() ?: "—",
+                            record.outputTokens?.toString() ?: "—",
+                            formatTavernDuration(record.durationMs)
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TavernRecordRow(values: List<String>, header: Boolean = false) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        values.forEachIndexed { index, value ->
+            Text(
+                text = value,
+                modifier = Modifier.weight(if (index == 0) 2.3f else 1f),
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+private fun formatTavernDuration(durationMs: Long): String {
+    val totalSeconds = durationMs / 1000
+    val seconds = totalSeconds % 60
+    val minutes = totalSeconds / 60 % 60
+    val hours = totalSeconds / 3600
+    return when {
+        hours > 0 -> "${hours}h${minutes}m${seconds}s"
+        minutes > 0 -> "${minutes}m${seconds}s"
+        else -> "${seconds}s"
     }
 }
 

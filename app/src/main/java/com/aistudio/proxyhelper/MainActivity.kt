@@ -297,6 +297,13 @@ private fun AIStudioProxyApp(
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
     }
+    LaunchedEffect(selectedTab, lifecycleOwner, viewModel) {
+        if (selectedTab == MainActivity.TAB_ACCOUNTS &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            viewModel.refreshServiceStatus(silent = true)
+        }
+    }
     var showDisclaimer by remember { mutableStateOf(!prefs.disclaimerAccepted) }
     var showWizard by remember {
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)

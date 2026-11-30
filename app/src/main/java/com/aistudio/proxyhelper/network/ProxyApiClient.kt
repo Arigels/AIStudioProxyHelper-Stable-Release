@@ -10,6 +10,8 @@ import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.data.ServiceStatus
+import com.aistudio.proxyhelper.data.TavernRecordsAvailability
+import com.aistudio.proxyhelper.data.TavernRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -207,6 +209,8 @@ class ProxyApiClient {
             }
 
             var rotationEnabled = false
+            var tavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE
+            var tavernRecentRequests = emptyList<TavernRequest>()
             val rotationByAccount = mutableMapOf<String, JSONObject>()
             readDetail("/rotation") { resp ->
                 val obj = JSONObject(resp.body?.string().orEmpty())
@@ -218,6 +222,21 @@ class ProxyApiClient {
                         val k = keys.next()
                         accObj.optJSONObject(k)?.let { rotationByAccount[k] = it }
                     }
+                }
+                if (!obj.has("tavern_recent_requests")) {
+                    tavernRecordsAvailability = TavernRecordsAvailability.UNSUPPORTED
+                } else {
+                    val records = obj.getJSONArray("tavern_recent_requests")
+                    tavernRecentRequests = List(minOf(records.length(), 5)) { index ->
+                        val record = records.getJSONObject(index)
+                        TavernRequest(
+                            completedAtMs = record.getLong("completed_at_ms"),
+                            durationMs = record.getLong("duration_ms"),
+                            inputTokens = if (record.isNull("input_tokens")) null else record.getLong("input_tokens"),
+                            outputTokens = if (record.isNull("output_tokens")) null else record.getLong("output_tokens")
+                        )
+                    }
+                    tavernRecordsAvailability = TavernRecordsAvailability.AVAILABLE
                 }
             }
 
@@ -347,6 +366,8 @@ class ProxyApiClient {
                 accounts = accounts,
                 activeAccountId = activeAccountId,
                 rotationEnabled = rotationEnabled,
+                tavernRecordsAvailability = tavernRecordsAvailability,
+                tavernRecentRequests = tavernRecentRequests,
                 quotaPolicy = quotaPolicy,
                 apiKeys = apiKeys,
                 models = models,

@@ -53,7 +53,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,7 +71,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.ProxySettings
-import com.aistudio.proxyhelper.net.LogCollector
 import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.RuntimeInstall
 import com.aistudio.proxyhelper.data.RuntimePlayback
@@ -116,7 +114,6 @@ fun SetupScreen(
 ) {
     val context = LocalContext.current
     val env = uiState.environment
-    var selectedOutputId by rememberSaveable { mutableStateOf<String?>(null) }
     fun triggerAction(action: TermuxAction) {
         when {
             action == TermuxAction.START_SERVICE -> onExecuteAction(action)
@@ -152,15 +149,12 @@ fun SetupScreen(
             onProxyAction = ::triggerAction,
             onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
-        RecentOperationOutput(uiState, selectedOutputId) { selectedOutputId = it }
         RuntimeRecommendationsCard(
             report = uiState.runtimeReport,
             action = uiState.runtimeAction,
             queryFailed = uiState.runtimeQueryFailed,
             feedback = uiState.runtimeFeedback,
             failedAction = uiState.runtimeFailedAction,
-            outputId = uiState.operations.firstOrNull { it.id == uiState.runtimeOutputId && it.failed }?.id,
-            onViewOutput = { selectedOutputId = it },
             onAction = onRuntimeAction,
             onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
         )
@@ -427,8 +421,12 @@ private fun PrimaryActionCard(
                 onRequest = onRequestTermuxPermission,
                 onConfigure = onConfigureTermux
             )
-            if (!service.online && dependencySetup == null && (!deployed || uiState.deploying)) {
-                Text(uiState.deployMessage.ifBlank { "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。" })
+            val deploymentFeedback = uiState.deployMessage.ifBlank { uiState.deploymentOperation?.result.orEmpty() }
+            if (deploymentFeedback.isNotBlank()) Text(deploymentFeedback)
+            if (dependencySetup == null && (uiState.deploying || !service.online && !deployed)) {
+                if (deploymentFeedback.isBlank()) {
+                    Text("点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。")
+                }
                 if (uiState.deploying) {
                     OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
                     if (uiState.awaitingConfirmation) {
@@ -734,63 +732,6 @@ private fun AdvancedSettingsCard(
 }
 
 @Composable
-private fun RecentOperationOutput(
-    uiState: MainUiState,
-    selectedId: String?,
-    onSelect: (String?) -> Unit
-) {
-    val outputs by LogCollector.operationOutputs.collectAsState()
-    val latest = uiState.operations.firstOrNull()
-    val failure = uiState.operations.firstOrNull { it.failed }
-    val selected = uiState.operations.firstOrNull { it.id == selectedId }
-
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text("最近操作输出", style = MaterialTheme.typography.titleMedium)
-            if (latest == null) {
-                Text("暂无操作输出")
-            } else {
-                Text(latest.result)
-                TextButton(onClick = { onSelect(latest.id) }) {
-                    Text("查看本次输出")
-                }
-                if (failure != null && failure.id != latest.id) {
-                    Text(failure.result)
-                    TextButton(onClick = { onSelect(failure.id) }) {
-                        Text("查看本次输出")
-                    }
-                }
-            }
-        }
-    }
-    if (selected != null) {
-        val output = outputs[selected.id]
-        val time = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(selected.time))
-        AlertDialog(
-            onDismissRequest = { onSelect(null) },
-            title = { Text(selected.title) },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text("操作时间 $time")
-                    Text("结果 ${selected.result}")
-                    val exitCode = output?.exitCode ?: selected.exitCode
-                    Text(if (exitCode == null) "尚未收到退出码" else "退出码 $exitCode")
-                    Text(output?.lines.orEmpty().joinToString("\n").ifBlank { "暂无本次输出" })
-                }
-            },
-            confirmButton = { TextButton(onClick = { onSelect(null) }) { Text("关闭") } }
-        )
-    }
-}
-
-
-@Composable
 private fun RestartProxyCard(
     uiState: MainUiState,
     onSaveTavernCommand: (String) -> Boolean,
@@ -981,6 +922,7 @@ private fun RestartProxyCard(
                 ) {
                     Text("启动酒馆和反代")
                 }
+                uiState.tavernOperation?.let { Text(it.result, style = MaterialTheme.typography.bodySmall) }
             }
 
             val action = when {
@@ -1012,20 +954,12 @@ private fun RestartProxyCard(
             ) {
                 Text(label)
             }
+            uiState.proxyOperation?.let { Text(it.result, style = MaterialTheme.typography.bodySmall) }
             OutlinedButton(
                 onClick = onCopyProxyStart,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("复制启动反代命令")
-            }
-            val launchResults = listOfNotNull(uiState.proxyStartOutputId, uiState.tavernOutputId)
-            launchResults.forEach { id ->
-                uiState.operations.firstOrNull { it.id == id }?.let { operation ->
-                    operation.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    if (operation.failed && operation.exitCode != null) {
-                        Text("退出码 ${operation.exitCode}，请在 Termux 查看会话输出。", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
             }
 
             if (isConfirmedOffline) {
@@ -1310,8 +1244,6 @@ private fun RuntimeRecommendationsCard(
     queryFailed: Boolean,
     feedback: String?,
     failedAction: RuntimeAction?,
-    outputId: String?,
-    onViewOutput: (String) -> Unit,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
@@ -1404,9 +1336,6 @@ private fun RuntimeRecommendationsCard(
                 else -> null
             }
             if (message != null) Text(message, style = typography.bodyMedium)
-            if (outputId != null) {
-                TextButton(onClick = { onViewOutput(outputId) }) { Text("查看本次输出") }
-            }
             if (queryFailed) {
                 Text("暂无法确认保活状态。请检查 Termux 授权，然后返回此页。", style = typography.bodyMedium)
             }

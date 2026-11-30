@@ -112,7 +112,7 @@ data class MainUiState(
     val environmentLoaded: Boolean = false,
     val activeProxyAction: TermuxAction? = null,
     val pendingOverlayAction: TermuxAction? = null,
-    val operations: List<TermuxOperation> = emptyList(),
+    val deploymentOperation: TermuxOperation? = null,
     val awaitingConfirmation: Boolean = false,
     val deployMessage: String = "",
     val deploying: Boolean = false,
@@ -144,7 +144,6 @@ data class MainUiState(
     val clientConnectionConfirmed: Boolean = false,
     val runtimeReport: RuntimeReport? = null,
     val runtimeAction: RuntimeAction? = null,
-    val runtimeOutputId: String? = null,
     val runtimeFeedback: String? = null,
     val runtimeFailedAction: RuntimeAction? = null,
     val runtimeQueryFailed: Boolean = false,
@@ -157,8 +156,8 @@ data class MainUiState(
     /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
     val bulkToggling: Boolean = false,
     val tavernStartCommand: String = "",
-    val tavernOutputId: String? = null,
-    val proxyStartOutputId: String? = null,
+    val tavernOperation: TermuxOperation? = null,
+    val proxyOperation: TermuxOperation? = null,
     val visibleProxyStartId: String? = null,
     /** 最近一次网络结论；null 表示网络正常或尚未判定，不显示提示 */
     val networkVerdict: NetworkVerdict? = null,
@@ -182,7 +181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val ACTION_DISPATCH_POLL_INTERVAL_MS = 1500L
         private const val ACTION_DISPATCH_TIMEOUT_MS = 20_000L
         private const val PROXY_PORT_CONFLICT = ProxyHealthState.PORT_CONFLICT_MESSAGE
-        private const val PROXY_UNCONFIRMED = "反代状态待确认，请查看本次输出。"
+        private const val PROXY_UNCONFIRMED = "暂无法确认反代启停结果。请在 Termux 检查对应会话后重试。"
         private const val TERMUX_PROBE_UNCONFIRMED = "未收到 Termux 检测结果，请重新检测。"
         private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
         private const val RUNTIME_PERMISSION_FAILED = "现象：未能操作后台运行选项。\n原因：Termux 授权或外部调用不可用。\n下一步：返回「反代」页检查 Termux 授权后重试。"
@@ -614,8 +613,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runtimeReport = report,
                     runtimeQueryFailed = report == null,
                     runtimeFailedAction = it.runtimeFailedAction.takeUnless { recoveredInstall },
-                    runtimeFeedback = it.runtimeFeedback.takeUnless { recoveredInstall },
-                    runtimeOutputId = it.runtimeOutputId.takeUnless { recoveredInstall }
+                    runtimeFeedback = it.runtimeFeedback.takeUnless { recoveredInstall }
                 )
             }
         }
@@ -637,12 +635,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             RuntimeAction.STATUS -> return
         }
         runtimeStatusGeneration++
-        val outputId = beginOperation(label)
+        val outputId = java.util.UUID.randomUUID().toString()
         _uiState.update {
             it.copy(
                 runtimeAction = action,
                 runtimeFeedback = null,
-                runtimeOutputId = null,
                 runtimeFailedAction = null
             )
         }
@@ -650,7 +647,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = TermuxBridge.runRuntimeCommand(
                 getApplication(), action, if (action == RuntimeAction.INSTALL) 120_000L else 20_000L, outputId
             )
-            val failure = runtimeFailureMessage(action, result)
+            val failure = runtimeFailureMessage(action, label, result)
             val summary = failure ?: when (action) {
                 RuntimeAction.INSTALL_WAKE -> "唤醒锁自动申请已安装。"
                 RuntimeAction.UNINSTALL_WAKE -> "已取消自动申请唤醒锁。"
@@ -660,7 +657,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 RuntimeAction.UNINSTALL -> "静音保活已卸载。"
                 RuntimeAction.STATUS -> error("Unexpected status operation")
             }
-            finishOperation(outputId, summary, failed = failure != null, exitCode = result.exitCode)
             // A status already dispatched can finish, but its generation cannot overwrite this action.
             runtimeStatusJob?.join()
             _uiState.update {
@@ -668,7 +664,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runtimeReport = result.report,
                     runtimeAction = null,
                     runtimeFeedback = summary,
-                    runtimeOutputId = outputId.takeIf { failure != null },
                     runtimeFailedAction = action.takeIf { failure != null }
                 )
             }
@@ -676,7 +671,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun runtimeFailureMessage(action: RuntimeAction, result: TermuxRuntimeResult): String? {
+    private fun runtimeFailureMessage(action: RuntimeAction, label: String, result: TermuxRuntimeResult): String? {
         val report = result.report
         val verified = report != null && !result.commandFailed && when (action) {
             RuntimeAction.INSTALL_WAKE -> report.wakeInstalled
@@ -696,6 +691,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         return when {
             result.accessUnavailable -> RUNTIME_PERMISSION_FAILED
+            result.exitCode != null && result.exitCode != 0 ->
+                "${label}失败（退出码 ${result.exitCode}）。请在 Termux 查看对应会话后重试。"
             result.commandFailed -> RUNTIME_COMMAND_FAILED
             else -> RUNTIME_UNCONFIRMED
         }
@@ -924,17 +921,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return TermuxActionHandoff.VPN_CONFIRMATION
         }
         if (tracked) {
-            val id = beginOperation(action.title)
+            val id = java.util.UUID.randomUUID().toString()
+            if (!deploy) {
+                LogCollector.beginOperation(id)
+                _uiState.value.proxyOperation?.let { startResultJobs.remove(it.id)?.cancel() }
+            }
             invalidateServiceRefresh()
             _uiState.update {
-                it.copy(activeProxyAction = action, visibleProxyStartId = null)
+                it.copy(
+                    activeProxyAction = action,
+                    visibleProxyStartId = null,
+                    deploymentOperation = if (deploy) TermuxOperation(id) else it.deploymentOperation,
+                    proxyOperation = if (deploy) it.proxyOperation else TermuxOperation(id)
+                )
             }
             updateOverlaySnapshot(_uiState.value.service)
             viewModelScope.launch {
                 val generation = termuxPermissionGeneration
                 try {
                     if (!env.termuxInstalled || !env.termuxRunCommandGranted) {
-                        finishOperation(id, "未授予 Termux 调用权限，可再次申请。", failed = true)
+                        finishOperation(id, "未授予 Termux 调用权限，可再次申请。")
                         return@launch
                     }
                     if (deploy) {
@@ -946,25 +952,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         recordTermuxProbe(probe, generation)
                         if (!proxyOperationCurrent(settings, generation)) {
-                            finishOperation(id, PROXY_UNCONFIRMED, failed = true)
+                            finishOperation(id, DEPLOY_UNCONFIRMED)
                             return@launch
                         }
                         val missing = probe.missingDependencies
                         if (!probe.externalReady || missing == null) {
                             val result = if (probe.externalDisabled) "Termux 尚未开启外部调用。" else TERMUX_PROBE_UNCONFIRMED
-                            finishOperation(id, result, failed = true)
+                            finishOperation(id, result)
                             return@launch
                         }
                         if (missing.isNotEmpty()) {
                             setDependencySetup(DependencySetup(missing))
-                            finishOperation(id, "请先补装 Termux 依赖。", failed = true)
+                            finishOperation(id, "请先补装 Termux 依赖。")
                             return@launch
                         }
                     }
                     val health = probeFreshProxyHealth(settings)
                     refreshEnvironment()
                     if (!proxyOperationCurrent(settings, generation)) {
-                        finishOperation(id, PROXY_UNCONFIRMED, failed = true)
+                        finishOperation(id, if (deploy) DEPLOY_UNCONFIRMED else PROXY_UNCONFIRMED)
                         return@launch
                     }
                     when {
@@ -972,8 +978,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (health == ProxyHealthState.PORT_CONFLICT || !_uiState.value.service.online) {
                                 applyProxyHealth(settings, health)
                             }
-                            val result = if (health == ProxyHealthState.PORT_CONFLICT) PROXY_PORT_CONFLICT else PROXY_UNCONFIRMED
-                            finishOperation(id, result, failed = true)
+                            val result = when {
+                                health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
+                                deploy -> DEPLOY_UNCONFIRMED
+                                else -> PROXY_UNCONFIRMED
+                            }
+                            finishOperation(id, result)
                             return@launch
                         }
                         health == ProxyHealthState.ONLINE && action != TermuxAction.STOP_SERVICE && !restart -> {
@@ -983,7 +993,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         health == ProxyHealthState.CONFIRMED_OFFLINE && action == TermuxAction.STOP_SERVICE -> {
                             applyProxyHealth(settings, health)
-                            finishOperation(id, "无法确认当前监听进程，请检查后重试。", failed = true)
+                            finishOperation(id, "无法确认当前监听进程，请检查后重试。")
                             return@launch
                         }
                     }
@@ -1006,7 +1016,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             deploymentSettings = null
                             deploymentPermissionGeneration = null
                         }
-                        finishOperation(id, "Termux 命令发送失败。", failed = true)
+                        finishOperation(id, "Termux 命令发送失败。请检查 Termux 授权后重试。")
                         return@launch
                     }
                     if (deploy) {
@@ -1043,28 +1053,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun proxyOperationCurrent(settings: ProxySettings, generation: Long): Boolean =
         settings === _uiState.value.settings && generation == termuxPermissionGeneration
 
-    private fun beginOperation(title: String, result: String? = null): String {
-        val id = java.util.UUID.randomUUID().toString()
-        LogCollector.beginOperation(id)
-        val initial = TermuxOperation(id, title, System.currentTimeMillis())
-        val operation = if (result == null) initial else initial.copy(result = result)
-        val operations = (listOf(operation) + _uiState.value.operations).take(12)
-        _uiState.update { it.copy(operations = operations) }
-        val evicted = startResultJobs.keys - operations.map { it.id }.toSet()
-        evicted.forEach { startResultJobs.remove(it)?.cancel() }
-        return id
-    }
-
-    private fun finishOperation(
-        id: String,
-        result: String,
-        failed: Boolean = false,
-        exitCode: Int? = null
-    ) {
+    private fun finishOperation(id: String, result: String) {
         _uiState.update { state ->
-            state.copy(operations = state.operations.map {
-                if (it.id == id) it.copy(result = result, failed = failed, exitCode = exitCode ?: it.exitCode) else it
-            })
+            when (id) {
+                state.deploymentOperation?.id -> state.copy(deploymentOperation = TermuxOperation(id, result))
+                state.proxyOperation?.id -> state.copy(proxyOperation = TermuxOperation(id, result))
+                state.tavernOperation?.id -> state.copy(tavernOperation = TermuxOperation(id, result))
+                else -> state
+            }
         }
     }
 
@@ -1117,18 +1113,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 online -> "反代已启动。"
                 failed -> "部署未完成。请在 Termux 查看错误输出，再重新部署。"
                 health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
-                else -> PROXY_UNCONFIRMED
+                else -> DEPLOY_UNCONFIRMED
             }
-            finishOperation(id, result, failed = !online)
             _uiState.update { it.copy(deploying = false, activeProxyAction = null,
-                awaitingConfirmation = false, deployMessage = if (online) "" else result) }
+                awaitingConfirmation = false, deploymentOperation = null, deployMessage = if (online) "" else result) }
         } else {
             val elapsed = System.currentTimeMillis() - settingsRepo.deploymentTime
             val unconfirmed = when {
                 manual || started -> elapsed > 30 * 60_000L
                 else -> elapsed > ACTION_DISPATCH_TIMEOUT_MS
             }
-            if (unconfirmed) finishOperation(id, PROXY_UNCONFIRMED, failed = true)
             _uiState.update {
                 it.copy(awaitingConfirmation = unconfirmed,
                     deployMessage = if (unconfirmed) DEPLOY_UNCONFIRMED else if (started) "正在等待 Termux 部署，请查看原会话的进度。" else it.deployMessage)
@@ -1286,12 +1280,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmDeployEnded() {
         if (!_uiState.value.awaitingConfirmation) return
-        finishOperation(settingsRepo.deploymentId, PROXY_UNCONFIRMED, failed = true)
         deploymentSettings = null
         deploymentPermissionGeneration = null
         settingsRepo.endDeployment(false)
         OverlayState.deployStartedAt = 0L
-        _uiState.update { it.copy(deploying = false, activeProxyAction = null, awaitingConfirmation = false, deployMessage = "") }
+        _uiState.update { it.copy(deploying = false, activeProxyAction = null, awaitingConfirmation = false, deployMessage = "", deploymentOperation = null) }
     }
 
     private suspend fun monitorActionDispatch(
@@ -1313,16 +1306,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val output = LogCollector.operationOutput(id)
             val receipt = startHandle?.result
             val outcome = if (receipt?.isCompleted == true) receipt.await() else null
-            val failure = startFailureMessage(outcome, settings.port)
+            val failure = startFailureMessage(outcome, action.title, settings.port)
             val exit = output?.exitCode ?: (outcome as? TermuxCommandOutcome.Exited)?.exitCode
             if (failure != null || (exit != null && exit != 0)) {
-                val result = failure ?: if (exit == 78) "无法确认当前监听进程，请检查后重试。" else "Termux 执行失败，请查看本次输出。"
-                finishOperation(id, result, failed = true, exitCode = exit)
+                val result = failure ?: if (exit == 78) "无法确认当前监听进程，请检查后重试。"
+                    else "${action.title}失败（退出码 $exit）。请在 Termux 查看对应会话后重试。"
+                finishOperation(id, result)
                 return
             }
             if (health == ProxyHealthState.PORT_CONFLICT) {
                 applyProxyHealth(settings, health)
-                finishOperation(id, PROXY_PORT_CONFLICT, failed = true)
+                finishOperation(id, PROXY_PORT_CONFLICT)
                 return
             }
             if (health == ProxyHealthState.CONFIRMED_OFFLINE) sawOffline = true
@@ -1342,7 +1336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         termuxProbePending = true
-        finishOperation(id, PROXY_UNCONFIRMED, failed = true)
+        finishOperation(id, PROXY_UNCONFIRMED)
     }
 
     fun copyActionCommand(action: TermuxAction) {
@@ -1889,10 +1883,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val health = if (healthAge != null && healthAge in 0..START_HEALTH_MAX_AGE_MS) {
             state.service.health
         } else ProxyHealthState.UNKNOWN
-        val proxyId = beginOperation("启动反代")
+        val proxyId = java.util.UUID.randomUUID().toString()
         val tavernCommand = request.tavernCommand
-        val tavernId = tavernCommand?.let { beginOperation("启动酒馆") }
-        _uiState.update { it.copy(proxyStartOutputId = proxyId, tavernOutputId = tavernId) }
+        val tavernId = tavernCommand?.let { java.util.UUID.randomUUID().toString() }
+        listOfNotNull(state.proxyOperation?.id, state.tavernOperation?.id).forEach {
+            startResultJobs.remove(it)?.cancel()
+        }
+        _uiState.update {
+            it.copy(
+                proxyOperation = TermuxOperation(proxyId),
+                tavernOperation = tavernId?.let { id -> TermuxOperation(id) },
+                visibleProxyStartId = null
+            )
+        }
 
         val needsProxy = health != ProxyHealthState.ONLINE
         if ((needsProxy || tavernId != null) && !TermuxBridge.openTermux(ctx)) {
@@ -1935,30 +1938,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (handle?.dispatched != true) {
             val granted = refreshEnvironment().termuxRunCommandGranted
             val failure = if (granted) "Termux 命令发送失败。请重试或在 Termux 手动运行。" else START_PERMISSION_REQUIRED
-            finishOperation(id, failure, failed = true)
+            finishOperation(id, failure)
             return
         }
         finishOperation(id, "已发送${label}启动命令")
         val result = handle.result ?: return
-        startResultJobs[id] = viewModelScope.launch {
+        val resultJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val outcome = result.await()
-                if (outcome == TermuxCommandOutcome.Unconfirmed) return@launch
-                val exit = (outcome as? TermuxCommandOutcome.Exited)?.exitCode
-                val failure = startFailureMessage(outcome, proxyPort)
-                finishOperation(
-                    id, failure ?: "${label}启动命令已执行结束。",
-                    failed = failure != null, exitCode = exit
-                )
+                val unconfirmed = if (proxyPort != null) PROXY_UNCONFIRMED
+                    else "暂无法确认酒馆启动结果。请在 Termux 检查对应会话后重试。"
+                val earlyOutcome = withTimeoutOrNull(ACTION_DISPATCH_TIMEOUT_MS) { result.await() }
+                if (earlyOutcome == null) {
+                    if (proxyPort == null || !_uiState.value.service.online) finishOperation(id, unconfirmed)
+                }
+                val outcome = earlyOutcome ?: result.await()
+                val message = when (outcome) {
+                    TermuxCommandOutcome.Unconfirmed ->
+                        if (proxyPort != null && _uiState.value.service.online) "反代已启动。" else unconfirmed
+                    else -> startFailureMessage(outcome, "启动$label", proxyPort) ?: "${label}启动命令已执行结束。"
+                }
+                finishOperation(id, message)
             } finally {
                 handle.cancelWait()
-                if (proxyPort != null) finishVisibleProxyStart(id)
+                if (proxyPort != null && _uiState.value.proxyOperation?.id == id) finishVisibleProxyStart(id)
                 startResultJobs.remove(id)
             }
         }
+        startResultJobs[id] = resultJob
+        resultJob.start()
     }
 
-    private fun startFailureMessage(outcome: TermuxCommandOutcome?, proxyPort: Int?): String? = when (outcome) {
+    private fun startFailureMessage(outcome: TermuxCommandOutcome?, action: String, proxyPort: Int?): String? = when (outcome) {
         TermuxCommandOutcome.ExternalAppsDisabled -> EXTERNAL_APPS_DISABLED
         is TermuxCommandOutcome.TermuxError -> "Termux 拒绝启动请求（错误 ${outcome.err}）。请打开 Termux 检查后重试。"
         is TermuxCommandOutcome.Exited -> when {
@@ -1966,7 +1976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             proxyPort != null && outcome.exitCode == 98 -> portOccupiedMessage(proxyPort)
             proxyPort != null && outcome.exitCode == 66 -> "找不到反代安装目录。请检查『安装目录』设置。"
             proxyPort != null && outcome.exitCode == 78 -> "无法确认当前监听进程，请检查后重试。"
-            else -> "启动命令执行失败。请在 Termux 查看本次输出。"
+            else -> "${action}失败（退出码 ${outcome.exitCode}）。请在 Termux 查看对应会话后重试。"
         }
         else -> null
     }

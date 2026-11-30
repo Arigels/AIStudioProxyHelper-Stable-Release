@@ -157,12 +157,21 @@ enum class ProxyHealthState(val label: String) {
 
 data class TermuxOperation(
     val id: String,
-    val title: String,
-    val time: Long,
-    val result: String = "正在等待 Termux 执行。",
-    val failed: Boolean = false,
-    val exitCode: Int? = null
+    val result: String = "正在等待 Termux 执行。"
 )
+
+data class TavernRequest(
+    val completedAtMs: Long,
+    val durationMs: Long,
+    val inputTokens: Long?,
+    val outputTokens: Long?
+)
+
+enum class TavernRecordsAvailability {
+    UNAVAILABLE,
+    UNSUPPORTED,
+    AVAILABLE
+}
 
 data class ServiceStatus(
     val checking: Boolean = false,
@@ -179,7 +188,9 @@ data class ServiceStatus(
     val lastCheckedAt: Long = 0L,
     val health: ProxyHealthState = ProxyHealthState.CHECKING,
     val accountsLoaded: Boolean = false,
-    val modelsLoaded: Boolean = false
+    val modelsLoaded: Boolean = false,
+    val tavernRecordsAvailability: TavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE,
+    val tavernRecentRequests: List<TavernRequest> = emptyList()
 ) {
     val online: Boolean get() = health == ProxyHealthState.ONLINE
 }

@@ -144,8 +144,9 @@ object TermuxBridge {
     private const val TERMUX_APK_URL =
         "https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_universal.apk"
     private const val MAINTAINED_BRANCH = "termux-server"
-    private const val PREVIOUS_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
-    private const val MAINTAINED_COMMIT = "c1d48a2e24c3927daa2b780675aabdb904fd347c"
+    private const val LEGACY_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
+    private const val PREVIOUS_MAINTAINED_COMMIT = "c1d48a2e24c3927daa2b780675aabdb904fd347c"
+    private const val MAINTAINED_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -180,12 +181,14 @@ object TermuxBridge {
         val verifyOrFail = "$verifyPinnedInstall || { echo '[部署] 维护版来源或提交核验失败' >&2; exit 1; }"
 
         val advancePinnedInstall =
-            "if [ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $PREVIOUS_MAINTAINED_COMMIT ]; then " +
+            "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) && " +
+                "if [ \"\$_maintained_head\" = $PREVIOUS_MAINTAINED_COMMIT ] || " +
+                "[ \"\$_maintained_head\" = $LEGACY_MAINTAINED_COMMIT ]; then " +
                 "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
                 "git -C \"\$repo\" diff --no-ext-diff --quiet -- && " +
                 "git -C \"\$repo\" diff --no-ext-diff --cached --quiet -- && " +
                 "git -C \"\$repo\" fetch --no-tags origin refs/heads/$MAINTAINED_BRANCH:$maintainedRef && " +
-                "git -C \"\$repo\" merge-base --is-ancestor $PREVIOUS_MAINTAINED_COMMIT $MAINTAINED_COMMIT && " +
+                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT && " +
                 "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && " +
                 "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT || " +
                 "{ echo '[部署] 维护版接续失败，请检查仓库来源、提交及本地改动' >&2; exit 1; }; fi"
