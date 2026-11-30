@@ -48,6 +48,11 @@ class ProxyApiClient {
         .writeTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
+    private val modelClient = probeClient.newBuilder()
+        .callTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
+        .build()
+
     private val quickClient = probeClient.newBuilder()
         .retryOnConnectionFailure(false)
         .callTimeout(2, TimeUnit.SECONDS)
@@ -348,33 +353,8 @@ class ProxyApiClient {
                 }
             }
 
-            // 4. Check /v1beta/models
-            ensureActive()
-            val models = mutableListOf<String>()
-            val modelsLoaded = runCatching {
-                val apiKey = apiKeys.firstOrNull()?.key
-                    ?: settings.webPassword.takeIf { it.isNotBlank() }
-                    ?: settings.apiTestKey
-                val req = Request.Builder()
-                    .url("$base/v1beta/models")
-                    .header("x-goog-api-key", apiKey)
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val arr = JSONObject(resp.body?.string().orEmpty()).getJSONArray("models")
-                    for (i in 0 until arr.length()) {
-                        val m = arr.optJSONObject(i) ?: continue
-                        val name = m.optCleanString("name").removePrefix("models/")
-                        if (name.isNotBlank()) models.add(name)
-                    }
-                    true
-                }
-            }.getOrDefault(false)
-
             ServiceStatus(
                 accountsLoaded = accountsLoaded,
-                modelsLoaded = modelsLoaded,
                 signerReady = signerReady,
                 signerRunning = signerRunning,
                 authEnabled = authEnabled,
@@ -386,15 +366,53 @@ class ProxyApiClient {
                 tavernRecentRequests = tavernRecentRequests,
                 quotaPolicy = quotaPolicy,
                 apiKeys = apiKeys,
-                models = models,
                 lastError = when {
                     authError != null -> "暂无法读取反代明细。$authError"
-                    detailsUnavailable || !modelsLoaded -> "暂无法读取反代明细"
+                    detailsUnavailable -> "暂无法读取反代明细"
                     else -> null
                 },
                 lastCheckedAt = System.currentTimeMillis()
             )
         }
+
+    suspend fun fetchModels(settings: ProxySettings, managementKey: String?): List<String>? {
+        val apiKey = managementKey
+            ?: settings.webPassword.takeIf { it.isNotBlank() }
+            ?: settings.apiTestKey
+        val request = runCatching {
+            Request.Builder()
+                .url("${settings.localBaseUrl}/v1beta/models")
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
+        }.getOrNull() ?: return null
+        return suspendCancellableCoroutine { continuation ->
+            val call = modelClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val models = runCatching {
+                        response.use {
+                            if (!it.isSuccessful) return@use null
+                            val entries = JSONObject(it.body?.string().orEmpty()).getJSONArray("models")
+                            buildList {
+                                for (i in 0 until entries.length()) {
+                                    val model = entries.optJSONObject(i) ?: continue
+                                    val name = model.optCleanString("name").removePrefix("models/")
+                                    if (name.isNotBlank()) add(name)
+                                }
+                            }
+                        }
+                    }.getOrNull()
+                    continuation.resume(models)
+                }
+            })
+        }
+    }
 
     suspend fun setUsageRecording(settings: ProxySettings, enabled: Boolean): Boolean? =
         withContext(Dispatchers.IO) {
@@ -563,12 +581,10 @@ class ProxyApiClient {
     suspend fun toggleAccount(
         settings: ProxySettings,
         accountId: String,
-        enabled: Boolean? = null
-    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        enabled: Boolean
+    ): Pair<Boolean?, String> = withContext(Dispatchers.IO) {
         val encoded = android.net.Uri.encode(accountId, "@._-")
-        val payload = JSONObject().apply {
-            if (enabled != null) put("enabled", enabled)
-        }
+        val payload = JSONObject().put("enabled", enabled)
         val req = Request.Builder()
             .url("${settings.localBaseUrl}/api/accounts/$encoded/toggle")
             .applyWebAuth(settings)
@@ -579,14 +595,20 @@ class ProxyApiClient {
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
                     val obj = runCatching { JSONObject(body) }.getOrNull()
-                    val nowEnabled = obj?.optBoolean("enabled", enabled ?: true) ?: true
-                    true to if (nowEnabled) "账号已启用" else "账号已停用"
+                    val confirmed = obj?.let {
+                        if (it.opt("id") == accountId) it.opt("enabled") as? Boolean else null
+                    }
+                    confirmed to when (confirmed) {
+                        true -> "账号已启用"
+                        false -> "账号已停用"
+                        null -> "暂无法确认账号状态，请稍后查看"
+                    }
                 } else {
-                    false to extractErrorMessage(body, resp.code)
+                    null to extractErrorMessage(body, resp.code)
                 }
             }
-        } catch (e: Exception) {
-            false to (e.message ?: "切换账号状态失败")
+        } catch (e: IOException) {
+            null to (e.message ?: "切换账号状态失败")
         }
     }
 

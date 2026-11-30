@@ -52,6 +52,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+enum class ModelListState { IDLE, LOADING, CURRENT, UNAVAILABLE }
+
 enum class TermuxExternalCallState { UNKNOWN, DISABLED, UNCONFIRMED, READY }
 
 internal enum class TermuxActionHandoff {
@@ -154,8 +156,9 @@ data class MainUiState(
     val savingUsageRecording: Boolean = false,
     val expandedQuotaAccountIds: Set<String> = emptySet(),
     val busyAccountId: String? = null,
-    /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
-    val bulkToggling: Boolean = false,
+    val pendingAccountChanges: Map<String, Boolean> = emptyMap(),
+    val bulkAccountTarget: Boolean? = null,
+    val modelListState: ModelListState = ModelListState.IDLE,
     val tavernStartCommand: String = "",
     val tavernOperation: TermuxOperation? = null,
     val tavernOverlayPermissionRequired: Boolean = false,
@@ -201,6 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PROXY_ALREADY_ONLINE = "反代已在运行"
         private const val START_CLICK_INTERVAL_MS = 750L
         private const val START_HEALTH_MAX_AGE_MS = 12_000L
+        private const val MODEL_REFRESH_INTERVAL_MS = 60_000L
     }
 
     private val settingsRepo = SettingsRepository(application)
@@ -227,8 +231,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val healthProbes = mutableMapOf<String, Deferred<ProxyHealthState>>()
     private var statusRefresh: Deferred<Unit>? = null
     private var detailsRefresh: Deferred<ServiceStatus?>? = null
+    private var modelRefresh: Job? = null
+    private var modelRequestedAt: Long? = null
+    private var modelManagementKey: String? = null
     private var confirmedOnlineAt: Long? = null
-    private var quotaDetectionSequence = 0L
     private var dependencyJob: Job? = null
     private data class VisibleCommand(val action: TermuxAction, val tavernCommand: String? = null)
 
@@ -427,8 +433,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         serviceGeneration++
         healthProbes.clear()
         statusRefresh = null
+        cancelServiceDetails()
+        cancelModelRefresh()
+        _uiState.update { state ->
+            state.copy(pendingAccountChanges = emptyMap(), bulkAccountTarget = null)
+        }
+    }
+
+    private fun cancelServiceDetails() {
         detailsRefresh?.cancel()
         detailsRefresh = null
+    }
+
+    private fun cancelModelRefresh() {
+        modelRefresh?.cancel()
+        modelRefresh = null
+        modelRequestedAt = null
+        modelManagementKey = null
+        _uiState.update { state ->
+            state.copy(
+                service = state.service.copy(modelsLoaded = false, models = emptyList()),
+                modelListState = ModelListState.IDLE
+            )
+        }
     }
 
     private fun blocksServicePolling(): Boolean =
@@ -464,7 +491,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             applyProxyHealth(settings, health)
             if (health == ProxyHealthState.ONLINE) {
-                refreshServiceDetails(settings, generation, currentAttempt)
+                refreshServiceDetails(settings, generation, currentAttempt, loadModels = true)
             } else if (!silent || wasOnline) {
                 judgeNetworkOnce()
             }
@@ -478,19 +505,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         generation == serviceGeneration && settings === _uiState.value.settings &&
             attempt == settingsRepo.deploymentId && !blocksServicePolling()
 
-    private fun refreshServiceDetails(settings: ProxySettings, generation: Long, attempt: String) {
-        if (detailsRefresh?.isActive == true) return
-        detailsRefresh = viewModelScope.async(start = CoroutineStart.LAZY) {
+    private fun refreshServiceDetails(
+        settings: ProxySettings,
+        generation: Long,
+        attempt: String,
+        loadModels: Boolean = false
+    ): Deferred<ServiceStatus?> {
+        detailsRefresh?.takeIf { it.isActive }?.let { return it }
+        return viewModelScope.async<ServiceStatus?>(start = CoroutineStart.LAZY) {
             val details = apiClient.fetchServiceDetails(settings)
+            val state = _uiState.value
+            if (!isCurrentRefresh(settings, generation, attempt) || !state.service.online) return@async null
+            val managementKey = details.apiKeys.firstOrNull()?.key
+            if (modelRefresh != null && (details.lastError == null || managementKey != null) &&
+                managementKey != modelManagementKey
+            ) {
+                cancelModelRefresh()
+            }
             val current = _uiState.value.service
-            if (!isCurrentRefresh(settings, generation, attempt) || !current.online) return@async null
-            val status = details.copy(health = current.health, checking = current.checking)
+            val pendingValues = current.accounts
+                .filter { it.id in state.pendingAccountChanges }
+                .associate { it.id to it.enabled }
+            val accounts = details.accounts.map { account ->
+                pendingValues[account.id]?.let { account.copy(enabled = it) } ?: account
+            }
+            val status = details.copy(
+                health = current.health,
+                checking = current.checking,
+                accounts = accounts,
+                models = current.models,
+                modelsLoaded = current.modelsLoaded
+            )
             if (status.accounts.isNotEmpty()) markImportConfirmed()
             _uiState.update { it.copy(service = status) }
             updateOverlaySnapshot(status)
+            if (loadModels) refreshModels(settings, generation, attempt)
             status
+        }.also {
+            detailsRefresh = it
+            it.start()
         }
-        detailsRefresh?.start()
+    }
+
+    private fun refreshModels(settings: ProxySettings, generation: Long, attempt: String, force: Boolean = false) {
+        val state = _uiState.value
+        if (!state.service.online || modelRefresh?.isActive == true ||
+            !isCurrentRefresh(settings, generation, attempt)
+        ) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && modelRequestedAt?.let { now - it < MODEL_REFRESH_INTERVAL_MS } == true) return
+        modelRequestedAt = now
+        val managementKey = state.service.apiKeys.firstOrNull()?.key
+            ?: modelManagementKey.takeIf { state.service.lastError != null }
+        modelManagementKey = managementKey
+        _uiState.update { it.copy(modelListState = ModelListState.LOADING) }
+        modelRefresh = viewModelScope.launch {
+            val models = apiClient.fetchModels(settings, managementKey)
+            if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return@launch
+            _uiState.update { current ->
+                if (models == null) {
+                    current.copy(modelListState = ModelListState.UNAVAILABLE)
+                } else {
+                    current.copy(
+                        modelListState = ModelListState.CURRENT,
+                        service = current.service.copy(models = models, modelsLoaded = true)
+                    )
+                }
+            }
+        }
     }
 
     private fun updateOverlaySnapshot(status: ServiceStatus) {
@@ -803,10 +885,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            if (_uiState.value.settings !== oldSettings) {
+                _uiState.update { it.copy(savingSecurityKeys = false) }
+                return@launch
+            }
             val updated = oldSettings.copy(
                 webPassword = cleanPwd,
                 apiTestKey = cleanApiKey.ifBlank { cleanPwd }.ifBlank { oldSettings.apiTestKey }
             )
+            invalidateServiceRefresh()
             settingsRepo.save(updated)
 
             val needRestart = serviceOnline &&
@@ -838,8 +925,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val currentSettings = _uiState.value.settings
             val (ok, msg, item) = apiClient.createApiKey(currentSettings, name, customKey)
+            if (_uiState.value.settings !== currentSettings) return@launch
             if (ok && item != null && item.key.isNotBlank()) {
                 val updated = currentSettings.copy(apiTestKey = item.key)
+                invalidateServiceRefresh()
                 settingsRepo.save(updated)
                 _uiState.update { it.copy(settings = updated, snackbarMessage = msg) }
             } else {
@@ -851,9 +940,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteApiKey(key: String) {
         viewModelScope.launch {
-            val (ok, msg) = apiClient.deleteApiKey(_uiState.value.settings, key)
+            val settings = _uiState.value.settings
+            val (ok, msg) = apiClient.deleteApiKey(settings, key)
+            if (_uiState.value.settings !== settings) return@launch
+            if (ok) {
+                invalidateServiceRefresh()
+                refreshServiceStatus(silent = true)
+            }
             _uiState.update { it.copy(snackbarMessage = msg) }
-            if (ok) refreshServiceStatus(silent = true)
         }
     }
 
@@ -1090,8 +1184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayState.deployStartedAt = 0L
         } else {
             confirmedOnlineAt = null
-            detailsRefresh?.cancel()
-            detailsRefresh = null
+            if (previous.online) invalidateServiceRefresh()
         }
         _uiState.update {
             val confirmedStart = online && it.visibleProxyStartId != null &&
@@ -1420,8 +1513,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (success) {
             val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
             markImportConfirmed()
-            detailsRefresh?.cancel()
-            detailsRefresh = null
+            cancelServiceDetails()
             refreshServiceStatus(silent = true)
             _uiState.update {
                 it.copy(
@@ -1455,32 +1547,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshQuotaDetection(showToast: Boolean = true) {
+        if (_uiState.value.quotaChecking) return
+        _uiState.update { it.copy(quotaChecking = true) }
         viewModelScope.launch {
-            val sequence = ++quotaDetectionSequence
+            val settings = _uiState.value.settings
             val generation = serviceGeneration
-            _uiState.update { it.copy(quotaChecking = true) }
+            val attempt = settingsRepo.deploymentId
+            val previousModelRefresh = modelRefresh
+            val modelAlreadyLoading = previousModelRefresh?.isActive == true
             try {
-                val refresh = refreshServiceStatus(silent = true) ?: return@launch
-                refresh.await()
-                if (generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
-                val details = detailsRefresh?.await()
-                if (!showToast || generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
+                refreshServiceStatus(silent = true)?.await() ?: return@launch
+                if (settings !== _uiState.value.settings || blocksServicePolling()) return@launch
                 val status = _uiState.value.service
                 val message = when {
                     status.health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
                     !status.online -> status.health.label
-                    details == null -> "暂无法读取反代明细"
-                    details.lastError != null -> details.lastError
+                    !isCurrentRefresh(settings, generation, attempt) -> return@launch
                     else -> {
-                        val todayCalls = details.accounts.sumOf { it.todayTotalRequests }
-                        "已同步管理台数据：${details.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${details.models.size} 个"
+                        // An account write may have invalidated the detail request in the health refresh.
+                        val details = detailsRefresh?.takeUnless { it.isCancelled }
+                            ?: refreshServiceDetails(settings, generation, attempt)
+                        details.join()
+                        if (!isCurrentRefresh(settings, generation, attempt)) return@launch
+                        if (modelRefresh == null || (!modelAlreadyLoading && modelRefresh === previousModelRefresh)) {
+                            refreshModels(settings, generation, attempt, force = true)
+                        }
+                        val current = _uiState.value
+                        val service = current.service
+                        val todayCalls = service.accounts.sumOf { it.todayTotalRequests }
+                        val modelCount = if (current.modelListState == ModelListState.CURRENT) {
+                            "，可用模型 ${service.models.size} 个"
+                        } else ""
+                        when {
+                            service.lastError != null -> service.lastError
+                            details.isCancelled -> return@launch
+                            else -> "已同步管理台数据：${service.accounts.size} 个账号，今日调用 $todayCalls 次$modelCount"
+                        }
                     }
                 }
-                showMessage(message)
+                if (showToast) showMessage(message)
             } finally {
-                if (sequence == quotaDetectionSequence) {
-                    _uiState.update { it.copy(quotaChecking = false) }
-                }
+                _uiState.update { it.copy(quotaChecking = false) }
             }
         }
     }
@@ -1505,9 +1612,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showMessage("记录设置未保存，请重试。")
                 } else {
                     // A detail request started before the write may still carry the old switch value.
-                    detailsRefresh?.cancel()
-                    detailsRefresh = null
+                    cancelServiceDetails()
                     _uiState.update { it.copy(service = it.service.copy(usageRecordingEnabled = saved)) }
+                    refreshServiceDetails(state.settings, generation, settingsRepo.deploymentId)
                 }
             } finally {
                 _uiState.update { it.copy(savingUsageRecording = false) }
@@ -1525,34 +1632,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAccountEnabled(accountId: String, enabled: Boolean? = null) {
+        val state = _uiState.value
+        if (!state.service.online || blocksServicePolling() || state.bulkAccountTarget != null ||
+            accountId in state.pendingAccountChanges || state.busyAccountId == accountId
+        ) return
+        val account = state.service.accounts.firstOrNull { it.id == accountId } ?: return
+        val target = enabled ?: !account.enabled
+        if (target == account.enabled) return
+        val generation = serviceGeneration
+        val attempt = settingsRepo.deploymentId
         viewModelScope.launch {
-            _uiState.update { it.copy(busyAccountId = accountId) }
-            val (ok, msg) = apiClient.toggleAccount(_uiState.value.settings, accountId, enabled)
-            _uiState.update { it.copy(busyAccountId = null, snackbarMessage = msg) }
-            if (ok) refreshServiceStatus(silent = true)
+            val (_, message) = requestAccountEnabled(state.settings, generation, attempt, accountId, target)
+                ?: return@launch
+            showMessage(message)
+            refreshServiceDetails(state.settings, generation, attempt)
         }
     }
 
-    /**
-     * 批量启用 / 停用：逐个串行调用单账号开关接口，不并发；单个失败不中断，全部跑完后再汇总一次。
-     * 只处理当前状态与目标不一致的账号，避免对已就绪账号重复下发。
-     */
     fun setAllAccountsEnabled(enabled: Boolean) {
-        if (_uiState.value.bulkToggling) return
+        val state = _uiState.value
+        if (!state.service.online || blocksServicePolling() || state.bulkAccountTarget != null ||
+            state.pendingAccountChanges.isNotEmpty() || state.busyAccountId != null
+        ) return
+        val targets = state.service.accounts.filter { it.enabled != enabled }
+        if (targets.isEmpty()) return
+        val generation = serviceGeneration
+        val attempt = settingsRepo.deploymentId
+        _uiState.update { it.copy(bulkAccountTarget = enabled) }
         viewModelScope.launch {
-            val targets = _uiState.value.service.accounts.filter { it.enabled != enabled }
-            if (targets.isEmpty()) return@launch
-            _uiState.update { it.copy(bulkToggling = true) }
             var success = 0
             var failed = 0
-            targets.forEach { acc ->
-                val (ok, msg) = apiClient.toggleAccount(_uiState.value.settings, acc.id, enabled)
-                if (ok) {
+            for (account in targets) {
+                val (confirmed, message) = requestAccountEnabled(
+                    state.settings, generation, attempt, account.id, enabled
+                ) ?: run {
+                    if (generation == serviceGeneration && state.settings === _uiState.value.settings) {
+                        _uiState.update { it.copy(bulkAccountTarget = null) }
+                    }
+                    return@launch
+                }
+                if (confirmed == enabled) {
                     success++
                 } else {
                     failed++
                     LogCollector.append(
-                        "批量${if (enabled) "启用" else "停用"}账号失败：${acc.email ?: acc.name} · $msg"
+                        "批量${if (enabled) "启用" else "停用"}账号失败：${account.email ?: account.name} · $message"
                     )
                 }
             }
@@ -1562,8 +1686,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 success == 0 -> "全部失败：$failed 个账号未能切换，失败原因见日志"
                 else -> "部分失败：成功 $success 个，失败 $failed 个，失败原因见日志"
             }
-            _uiState.update { it.copy(bulkToggling = false, snackbarMessage = message) }
-            refreshServiceStatus(silent = true)
+            _uiState.update { it.copy(bulkAccountTarget = null, snackbarMessage = message) }
+            refreshServiceDetails(state.settings, generation, attempt)
+        }
+    }
+
+    private suspend fun requestAccountEnabled(
+        settings: ProxySettings,
+        generation: Long,
+        attempt: String,
+        accountId: String,
+        enabled: Boolean
+    ): Pair<Boolean?, String>? {
+        if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return null
+        _uiState.update { it.copy(pendingAccountChanges = it.pendingAccountChanges + (accountId to enabled)) }
+        try {
+            val result = apiClient.toggleAccount(settings, accountId, enabled)
+            if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return null
+            // A detail request started before this reply may still hold the old account value.
+            cancelServiceDetails()
+            val confirmed = result.first
+            _uiState.update { state ->
+                val accounts = if (confirmed == null) {
+                    state.service.accounts
+                } else {
+                    state.service.accounts.map {
+                        if (it.id == accountId) it.copy(enabled = confirmed) else it
+                    }
+                }
+                state.copy(
+                    pendingAccountChanges = state.pendingAccountChanges - accountId,
+                    service = state.service.copy(accounts = accounts)
+                )
+            }
+            if (confirmed != null) updateOverlaySnapshot(_uiState.value.service)
+            return result
+        } finally {
+            if (generation == serviceGeneration && settings === _uiState.value.settings &&
+                accountId in _uiState.value.pendingAccountChanges
+            ) {
+                _uiState.update { it.copy(pendingAccountChanges = it.pendingAccountChanges - accountId) }
+            }
         }
     }
 
@@ -2207,7 +2370,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (status.online) {
                 appendLine("签名引擎：ready=${status.signerReady} running=${status.signerRunning}")
                 appendLine("账号数：${status.accounts.size}")
-                appendLine("模型数：${status.models.size}")
+                val current = _uiState.value
+                val modelCount = if (current.settings === settings && current.service.online &&
+                    current.service.modelsLoaded
+                ) current.service.models.size.toString() else "未确认"
+                appendLine("模型数：$modelCount")
                 if (status.accounts.isEmpty()) appendLine("提示：还没有导入任何账号")
             } else {
                 appendLine("Termux 已安装：${env.termuxInstalled}")

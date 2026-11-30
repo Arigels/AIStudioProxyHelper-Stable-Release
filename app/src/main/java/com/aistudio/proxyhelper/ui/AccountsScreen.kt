@@ -324,6 +324,16 @@ private fun QuotaDetectionOverviewCard(
     val total429 = accounts.sumOf { it.totalRateLimited }
     val enabledCount = accounts.count { it.enabled }
     val readyCount = accounts.count { it.enabled && it.isAvailable && !it.sessionExpired }
+    val modelSummary = when {
+        uiState.modelListState == ModelListState.UNAVAILABLE && service.modelsLoaded ->
+            "模型 ${service.models.size} · 模型列表暂未更新"
+        uiState.modelListState == ModelListState.UNAVAILABLE -> "模型列表暂未更新"
+        service.modelsLoaded -> "模型 ${service.models.size}"
+        else -> "模型加载中"
+    }
+    val bulkTarget = uiState.bulkAccountTarget
+    val canToggleAll = bulkTarget == null && uiState.pendingAccountChanges.isEmpty() &&
+        uiState.busyAccountId == null
     // 「全部停用」必须二次确认；「全部启用」直接执行
     var showBulkDisableConfirm by remember { mutableStateOf(false) }
 
@@ -477,7 +487,7 @@ private fun QuotaDetectionOverviewCard(
                     QuotaSummaryTile(
                         label = "可用账号",
                         value = "$readyCount / ${accounts.size}",
-                        sub = "已启用 $enabledCount 个 · 模型 ${service.models.size}",
+                        sub = "已启用 $enabledCount 个 · $modelSummary",
                         modifier = Modifier.weight(1f)
                     )
                     QuotaSummaryTile(
@@ -488,21 +498,26 @@ private fun QuotaDetectionOverviewCard(
                     )
                 }
 
+                if (bulkTarget != null) {
+                    Text(
+                        text = if (bulkTarget) "正在启用账号…" else "正在停用账号…",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
                     TextButton(
                         onClick = { onToggleAllAccounts(true) },
-                        enabled = !uiState.bulkToggling &&
-                            accounts.isNotEmpty() && enabledCount < accounts.size,
+                        enabled = canToggleAll && enabledCount < accounts.size,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text("全部启用", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
                         onClick = { showBulkDisableConfirm = true },
-                        enabled = !uiState.bulkToggling && enabledCount > 0,
+                        enabled = canToggleAll && enabledCount > 0,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text("全部停用", style = MaterialTheme.typography.labelMedium)
@@ -570,7 +585,8 @@ private fun QuotaDetectionOverviewCard(
                     onClick = {
                         showBulkDisableConfirm = false
                         onToggleAllAccounts(false)
-                    }
+                    },
+                    enabled = service.online && canToggleAll && enabledCount > 0
                 ) {
                     Text("停用全部")
                 }
@@ -738,13 +754,15 @@ private fun AccountsQuotaSectionCard(
                     AccountQuotaItemCard(
                         acc = acc,
                         isActive = isActive,
-                        isBusy = uiState.busyAccountId == acc.id,
+                        isBusy = uiState.busyAccountId == acc.id || acc.id in uiState.pendingAccountChanges,
+                        pendingEnabled = uiState.pendingAccountChanges[acc.id],
+                        toggleAllowed = uiState.service.online && uiState.bulkAccountTarget == null,
                         expanded = expanded,
                         allModels = uiState.service.models,
                         policy = policy,
                         onToggleExpand = { onSetQuotaAccountsExpanded(setOf(acc.id), !expanded) },
                         onActivate = { onActivateAccount(acc.id) },
-                        onToggleEnabled = { onToggleAccount(acc.id, !acc.enabled) },
+                        onToggleEnabled = { onToggleAccount(acc.id, it) },
                         onDetect = { onDetectAccount(acc.id) },
                         onDelete = { onRequestDeleteAccount(acc) },
                         onGoToImport = onGoToImport
@@ -798,12 +816,14 @@ private fun AccountQuotaItemCard(
     acc: AccountSummary,
     isActive: Boolean,
     isBusy: Boolean,
+    pendingEnabled: Boolean?,
+    toggleAllowed: Boolean,
     expanded: Boolean,
     allModels: List<String>,
     policy: QuotaPolicySnapshot,
     onToggleExpand: () -> Unit,
     onActivate: () -> Unit,
-    onToggleEnabled: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
     onDetect: () -> Unit,
     onDelete: () -> Unit,
     onGoToImport: () -> Unit
@@ -986,7 +1006,13 @@ private fun AccountQuotaItemCard(
                         )
                     }
                 }
-                if (isBusy) {
+                if (pendingEnabled != null) {
+                    Text(
+                        text = if (pendingEnabled) "启用中…" else "停用中…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else if (isBusy) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp
@@ -994,7 +1020,8 @@ private fun AccountQuotaItemCard(
                 } else {
                     Switch(
                         checked = acc.enabled,
-                        onCheckedChange = { onToggleEnabled() }
+                        onCheckedChange = onToggleEnabled,
+                        enabled = toggleAllowed
                     )
                 }
             }
