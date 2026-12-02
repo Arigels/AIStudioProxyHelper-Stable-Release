@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -956,21 +957,63 @@ private fun ServiceStatusCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
             val baseUrl = settings.localBaseUrl
-            val geminiUrl = "$baseUrl/v1beta"
             AddressCopyRow(
-                label = "通用代理地址",
+                label = "本机代理地址",
                 url = baseUrl,
-                usage = "客户端会自动补接口版本时，填写这个地址。",
-                copyLabel = "复制通用地址",
                 onCopy = { onCopyText("通用地址", baseUrl) }
             )
-            AddressCopyRow(
-                label = "Gemini API 地址",
-                url = geminiUrl,
-                usage = "客户端要求填写带 /v1beta 的 Gemini 接口前缀时使用。",
-                copyLabel = "复制 /v1beta",
-                onCopy = { onCopyText("Gemini 地址", geminiUrl) }
-            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    FilledTonalButton(
+                        onClick = { onCopyText("通用地址", baseUrl) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "复制通用地址",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    Text(
+                        text = "客户端会自动补接口版本时，填写这个地址。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { onCopyText("Gemini 地址", "$baseUrl/v1beta") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = "复制 /v1beta",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    Text(
+                        text = "客户端要求填写带 /v1beta 的 Gemini 接口前缀时使用。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             if (service.online) {
                 FilledTonalButton(
@@ -1223,38 +1266,33 @@ private fun StatusMetricChip(
 private fun AddressCopyRow(
     label: String,
     url: String,
-    usage: String,
-    copyLabel: String,
     onCopy: () -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = label,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            TextButton(onClick = onCopy) {
-                Text(copyLabel)
-            }
+            Text(
+                text = url,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium
+            )
         }
-        Text(
-            text = url,
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium
-        )
-        Text(
-            text = usage,
-            modifier = Modifier.padding(top = 4.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        IconButton(onClick = onCopy) {
+            Icon(
+                imageVector = Icons.Filled.ContentCopy,
+                contentDescription = "复制 $label",
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 
