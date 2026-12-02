@@ -155,9 +155,9 @@ async def get_rotation_status(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     """获取账号黏性调度与配额状态。"""
-    from aistudio_api.application.api_service_gemini import get_tavern_recent_requests
+    from aistudio_api.application.api_service_gemini import get_recent_generation_usage
 
-    tavern_recent_requests = get_tavern_recent_requests()
+    recent_generation_usage = get_recent_generation_usage()
     rotator = runtime_state.rotator
     if rotator is None:
         return {
@@ -165,7 +165,8 @@ async def get_rotation_status(
             "mode": "sticky",
             "message": "调度器未初始化",
             "accounts": {},
-            "tavern_recent_requests": tavern_recent_requests,
+            "recent_generation_usage": recent_generation_usage,
+            "tavern_recent_requests": recent_generation_usage or [],
         }
 
     accounts = rotator.get_all_stats()
@@ -182,7 +183,8 @@ async def get_rotation_status(
         "enabled": True,
         "mode": "sticky",
         "accounts": accounts,
-        "tavern_recent_requests": tavern_recent_requests,
+        "recent_generation_usage": recent_generation_usage,
+        "tavern_recent_requests": recent_generation_usage or [],
     }
 
 

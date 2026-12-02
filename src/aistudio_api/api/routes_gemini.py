@@ -48,7 +48,7 @@ async def generate_content(
         req,
         client,
         stream=False,
-        tavern=getattr(request.state, "tavern_generation", None),
+        generation=getattr(request.state, "generation_usage", None),
     )
 
 
@@ -66,7 +66,7 @@ async def stream_generate_content(
         req,
         client,
         stream=True,
-        tavern=getattr(request.state, "tavern_generation", None),
+        generation=getattr(request.state, "generation_usage", None),
     )
 
 

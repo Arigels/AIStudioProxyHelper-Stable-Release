@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from aistudio_api.application.api_service_gemini import (
-    TavernGeneration,
+    GenerationUsage,
     classify_gemini_error_payload,
 )
 from aistudio_api.config import settings
@@ -405,9 +405,9 @@ async def logging_and_dump_middleware(request, call_next):
     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
     console_dump = is_dump_requests_enabled() and not is_static
     file_dump = is_dump_to_file_enabled() and not is_static
-    # 酒馆用量记录只使用生成收尾的数据，不转储请求或响应。
+    # 生成用量只取生成收尾的数据，生成请求不进入正文转储。
     dump_enabled = (console_dump or file_dump) and not hasattr(
-        request.state, "tavern_generation"
+        request.state, "generation_usage"
     )
 
     req_id = ""
@@ -697,7 +697,7 @@ async def root_index():
     return JSONResponse({"message": "AI Studio API Web UI"})
 
 
-class TavernGenerationMiddleware:
+class GenerationUsageMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
@@ -705,17 +705,18 @@ class TavernGenerationMiddleware:
         if (
             scope["type"] != "http"
             or scope["method"] != "POST"
-            or not scope["path"].startswith("/tavern/v1beta/")
+            or not scope["path"].startswith(("/v1beta/", "/tavern/v1beta/"))
             or not scope["path"].endswith((":generateContent", ":streamGenerateContent"))
         ):
             await self.app(scope, receive, send)
             return
 
-        generation = TavernGeneration(started_at=time.perf_counter())
-        scope.setdefault("state", {})["tavern_generation"] = generation
+        generation = GenerationUsage(started_at=time.perf_counter())
+        scope.setdefault("state", {})["generation_usage"] = generation
         disconnected = Event()
         body_received = False
         successful_status = False
+        response_completed = False
 
         async with create_task_group() as tasks:
 
@@ -723,8 +724,9 @@ class TavernGenerationMiddleware:
                 # The final request-body message has already been consumed.
                 while (await receive())["type"] != "http.disconnect":
                     continue
-                disconnected.set()
-                tasks.cancel_scope.cancel()
+                if not response_completed:
+                    disconnected.set()
+                    tasks.cancel_scope.cancel()
 
             async def receive_request() -> Message:
                 nonlocal body_received
@@ -740,7 +742,7 @@ class TavernGenerationMiddleware:
                 return message
 
             async def send_response(message: Message) -> None:
-                nonlocal successful_status
+                nonlocal successful_status, response_completed
                 if message["type"] == "http.response.start":
                     successful_status = 200 <= message["status"] < 300
                 await send(message)
@@ -750,15 +752,17 @@ class TavernGenerationMiddleware:
                     and message["type"] == "http.response.body"
                     and not message.get("more_body", False)
                 ):
-                    generation.record_completed()
+                    response_completed = True
 
             try:
                 await self.app(scope, receive_request, send_response)
+                if response_completed and not disconnected.is_set():
+                    generation.record_completed()
             finally:
                 tasks.cancel_scope.cancel()
 
 
-app.add_middleware(TavernGenerationMiddleware)
+app.add_middleware(GenerationUsageMiddleware)
 
 
 def main():

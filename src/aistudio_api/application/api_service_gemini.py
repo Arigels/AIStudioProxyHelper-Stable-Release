@@ -6,7 +6,6 @@ import asyncio
 import json
 import re
 import time
-from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -47,6 +46,7 @@ from aistudio_api.application.chat_service import (
     NormalizedGeminiRequest,
     normalize_gemini_request,
 )
+from aistudio_api.config import resolve_data_dir
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
@@ -76,6 +76,7 @@ from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.gateway.wire_parser import (
     is_terminal_wire_finish_reason,
 )
+from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import (
     get_logger,
     set_current_request_account,
@@ -83,17 +84,50 @@ from aistudio_api.infrastructure.utils.logger import (
 
 logger = get_logger("api.gemini")
 
-_tavern_recent_requests: deque[dict[str, int | None]] = deque(maxlen=5)
-_tavern_records_lock = Lock()
+_RECENT_USAGE_LIMIT = 5
+_RECENT_USAGE_FIELDS = {"completed_at_ms", "duration_ms", "input_tokens", "output_tokens"}
+_recent_generation_usage: list[dict[str, int | None]] | None = None
+_generation_usage_lock = Lock()
 
 
-def get_tavern_recent_requests() -> list[dict[str, int | None]]:
-    with _tavern_records_lock:
-        return list(_tavern_recent_requests)
+def _load_recent_generation_usage(path: Path) -> list[dict[str, int | None]]:
+    global _recent_generation_usage
+    if _recent_generation_usage is not None:
+        return _recent_generation_usage
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        records = []
+    if not isinstance(records, list) or len(records) > _RECENT_USAGE_LIMIT:
+        raise ValueError("invalid recent generation usage list")
+    for record in records:
+        if not isinstance(record, dict) or record.keys() != _RECENT_USAGE_FIELDS:
+            raise ValueError("invalid recent generation usage record")
+        for field, value in record.items():
+            if field in ("input_tokens", "output_tokens") and value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError("invalid recent generation usage value")
+    _recent_generation_usage = records
+    return records
+
+
+def get_recent_generation_usage() -> list[dict[str, int | None]] | None:
+    with _generation_usage_lock:
+        try:
+            records = _recent_generation_usage
+            if records is None:
+                records = _load_recent_generation_usage(
+                    resolve_data_dir() / "recent_generation_usage.json"
+                )
+            return list(records)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("读取最近用量失败: %s", type(exc).__name__)
+            return None
 
 
 @dataclass
-class TavernGeneration:
+class GenerationUsage:
     started_at: float
     usage: tuple[int | None, int | None] | None = None
 
@@ -107,19 +141,27 @@ class TavernGeneration:
         )
 
     def record_completed(self) -> None:
+        global _recent_generation_usage
         if self.usage is None:
             return
         input_tokens, output_tokens = self.usage
-        with _tavern_records_lock:
-            _tavern_recent_requests.appendleft(
-                {
-                    "completed_at_ms": time.time_ns() // 1_000_000,
-                    "duration_ms": int((time.perf_counter() - self.started_at) * 1000),
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                }
-            )
         self.usage = None
+        with _generation_usage_lock:
+            record = {
+                "completed_at_ms": time.time_ns() // 1_000_000,
+                "duration_ms": int((time.perf_counter() - self.started_at) * 1000),
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+            }
+            try:
+                path = resolve_data_dir() / "recent_generation_usage.json"
+                records = _load_recent_generation_usage(path)
+                snapshot = [record, *records[:_RECENT_USAGE_LIMIT - 1]]
+                atomic_write_json(path, snapshot, compact=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("写入最近用量失败: %s", type(exc).__name__)
+            else:
+                _recent_generation_usage = snapshot
 
 
 def _effective_max_retries() -> int:
@@ -985,7 +1027,7 @@ async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
-    tavern: TavernGeneration | None = None,
+    generation: GenerationUsage | None = None,
 ) -> GeminiGenerateContentResponse:
     last_error: Exception | None = None
     auth_manager = Auth403RetryManager()
@@ -1079,8 +1121,8 @@ async def _do_generate_content(
                 modelVersion=normalized.model,
                 responseId=output.response_id or None,
             )
-            if tavern is not None:
-                tavern.mark_generated(output.usage)
+            if generation is not None:
+                generation.mark_generated(output.usage)
             return response
         except BaseException as exc:
             if not isinstance(exc, Exception):
@@ -1174,15 +1216,15 @@ async def handle_gemini_generate_content(
     client: AIStudioClient,
     *,
     stream: bool,
-    tavern: TavernGeneration | None = None,
+    generation: GenerationUsage | None = None,
 ):
     if stream:
         return _build_gemini_streaming_response(
-            client=client, req=req, model_path=model_path, tavern=tavern
+            client=client, req=req, model_path=model_path, generation=generation
         )
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
     gen_task = asyncio.create_task(
-        _do_generate_content(model_path, req, client, tavern)
+        _do_generate_content(model_path, req, client, generation)
     )
     try:
         # 前 10 秒直接等待结果；绝大多数请求在此期间返回标准对象
@@ -1210,8 +1252,8 @@ async def handle_gemini_generate_content(
                     "utf-8"
                 )
             except Exception as exc:
-                if tavern is not None:
-                    tavern.usage = None
+                if generation is not None:
+                    generation.usage = None
                 code, msg, status_str = classify_gemini_error_payload(exc)
                 err_payload = {
                     "error": {
@@ -1422,7 +1464,7 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
-    tavern: TavernGeneration | None = None,
+    generation: GenerationUsage | None = None,
 ) -> StreamingResponse:
     async def stream_with_retries():
         normalized = None
@@ -1682,8 +1724,8 @@ def _build_gemini_streaming_response(
                 model_version=target_model,
                 response_id=latest_response_id,
             )
-            if stream_completed and tavern is not None:
-                tavern.mark_generated(final_usage)
+            if stream_completed and generation is not None:
+                generation.mark_generated(final_usage)
         except Exception as exc:
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
             yield format_sse_error(exc)
