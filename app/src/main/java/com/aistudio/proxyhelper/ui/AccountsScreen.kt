@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -55,7 +54,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -65,12 +63,11 @@ import com.aistudio.proxyhelper.data.AccountSummary
 import com.aistudio.proxyhelper.data.ErrorCodeRules
 import com.aistudio.proxyhelper.data.ErrorKind
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
-import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.data.ServiceStatus
-import com.aistudio.proxyhelper.data.TavernRecordsAvailability
+import com.aistudio.proxyhelper.data.UsageRecordsAvailability
 import com.aistudio.proxyhelper.overlay.OverlayState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -97,7 +94,6 @@ private val FALLBACK_DISPLAY_MODELS = listOf(
 @Composable
 fun AccountsScreen(
     uiState: MainUiState,
-    onSetUsageRecording: (Boolean) -> Unit,
     onRefreshQuota: () -> Unit,
     onSetQuotaAccountsExpanded: (Set<String>, Boolean) -> Unit,
     onOpenConsole: () -> Unit,
@@ -120,7 +116,7 @@ fun AccountsScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        TavernRecentRecords(uiState.service, uiState.savingUsageRecording, onSetUsageRecording)
+        RecentGenerationUsageCard(uiState.service)
 
         val lastFinding = uiState.lastError
         val lastFindingAt = uiState.lastErrorAt
@@ -192,78 +188,38 @@ fun AccountsScreen(
 }
 
 @Composable
-private fun TavernRecentRecords(
-    service: ServiceStatus,
-    saving: Boolean,
-    onSetUsageRecording: (Boolean) -> Unit
-) {
-    val records = service.tavernRecentRequests
-    val recordingEnabled = service.usageRecordingEnabled == true
-    val canToggle = service.online && service.usageRecordingEnabled != null && !saving
-    val message = when {
-        service.health == ProxyHealthState.CONFIRMED_OFFLINE -> "反代未运行。启动后可查看用量记录。"
-        service.tavernRecordsAvailability == TavernRecordsAvailability.UNAUTHORIZED ->
-            "无法读取用量记录。请检查 Web 管理密码。"
-        service.tavernRecordsAvailability == TavernRecordsAvailability.UNSUPPORTED ->
-            "如需启用，请在「反代」页停止反代，再在「维护与修复」中点击「更新并重新编译修复」。"
-        service.tavernRecordsAvailability == TavernRecordsAvailability.UNAVAILABLE -> "暂无法读取用量记录"
-        records.isEmpty() -> "暂无用量记录"
-        else -> null
+private fun RecentGenerationUsageCard(service: ServiceStatus) {
+    val records = service.recentGenerationUsage
+    val message = when (service.usageRecordsAvailability) {
+        UsageRecordsAvailability.UNAVAILABLE -> "暂无法读取最近记录，请检查反代状态后重试"
+        UsageRecordsAvailability.UNSUPPORTED -> "当前反代版本暂不支持最近记录，请到反代页更新并重新编译修复"
+        UsageRecordsAvailability.AVAILABLE -> if (records.isEmpty()) "还没有输入输出记录" else null
     }
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "最近记录",
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .toggleable(
-                            value = recordingEnabled,
-                            enabled = canToggle,
-                            role = Role.Switch,
-                            onValueChange = onSetUsageRecording
-                        ),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "记录输入输出",
-                        modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Switch(checked = recordingEnabled, onCheckedChange = null, enabled = canToggle)
-                }
-            }
             Text(
-                text = "可选功能，按需启用。开启后记录本机反代最近五次成功生成的用量。",
-                style = MaterialTheme.typography.bodySmall
+                text = "最近记录",
+                modifier = Modifier.fillMaxWidth(),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
             )
-            TavernRecordRow(listOf("时间", "输入", "输出", "用时"), header = true)
+            GenerationUsageRow(listOf("时间", "输入", "输出", "用时"), header = true)
             HorizontalDivider()
             if (message != null) {
                 Text(message, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            }
-            if (records.isNotEmpty()) {
+            } else {
                 val formatter = SimpleDateFormat("yyyy/MM/dd/HH:mm", Locale.ROOT)
                 records.forEach { record ->
-                    TavernRecordRow(
+                    GenerationUsageRow(
                         listOf(
                             formatter.format(Date(record.completedAtMs)),
                             record.inputTokens?.toString() ?: "—",
                             record.outputTokens?.toString() ?: "—",
-                            formatTavernDuration(record.durationMs)
+                            formatGenerationDuration(record.durationMs)
                         )
                     )
                 }
@@ -273,7 +229,7 @@ private fun TavernRecentRecords(
 }
 
 @Composable
-private fun TavernRecordRow(values: List<String>, header: Boolean = false) {
+private fun GenerationUsageRow(values: List<String>, header: Boolean = false) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -291,7 +247,7 @@ private fun TavernRecordRow(values: List<String>, header: Boolean = false) {
     }
 }
 
-private fun formatTavernDuration(durationMs: Long): String {
+private fun formatGenerationDuration(durationMs: Long): String {
     val totalSeconds = durationMs / 1000
     val seconds = totalSeconds % 60
     val minutes = totalSeconds / 60 % 60
@@ -324,16 +280,6 @@ private fun QuotaDetectionOverviewCard(
     val total429 = accounts.sumOf { it.totalRateLimited }
     val enabledCount = accounts.count { it.enabled }
     val readyCount = accounts.count { it.enabled && it.isAvailable && !it.sessionExpired }
-    val modelSummary = when {
-        uiState.modelListState == ModelListState.UNAVAILABLE && service.modelsLoaded ->
-            "模型 ${service.models.size} · 模型列表暂未更新"
-        uiState.modelListState == ModelListState.UNAVAILABLE -> "模型列表暂未更新"
-        service.modelsLoaded -> "模型 ${service.models.size}"
-        else -> "模型加载中"
-    }
-    val bulkTarget = uiState.bulkAccountTarget
-    val canToggleAll = bulkTarget == null && uiState.pendingAccountChanges.isEmpty() &&
-        uiState.busyAccountId == null
     // 「全部停用」必须二次确认；「全部启用」直接执行
     var showBulkDisableConfirm by remember { mutableStateOf(false) }
 
@@ -487,7 +433,7 @@ private fun QuotaDetectionOverviewCard(
                     QuotaSummaryTile(
                         label = "可用账号",
                         value = "$readyCount / ${accounts.size}",
-                        sub = "已启用 $enabledCount 个 · $modelSummary",
+                        sub = "已启用 $enabledCount 个 · 模型 ${service.models.size}",
                         modifier = Modifier.weight(1f)
                     )
                     QuotaSummaryTile(
@@ -498,26 +444,21 @@ private fun QuotaDetectionOverviewCard(
                     )
                 }
 
-                if (bulkTarget != null) {
-                    Text(
-                        text = if (bulkTarget) "正在启用账号…" else "正在停用账号…",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
                     TextButton(
                         onClick = { onToggleAllAccounts(true) },
-                        enabled = canToggleAll && enabledCount < accounts.size,
+                        enabled = !uiState.bulkToggling &&
+                            accounts.isNotEmpty() && enabledCount < accounts.size,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text("全部启用", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(
                         onClick = { showBulkDisableConfirm = true },
-                        enabled = canToggleAll && enabledCount > 0,
+                        enabled = !uiState.bulkToggling && enabledCount > 0,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text("全部停用", style = MaterialTheme.typography.labelMedium)
@@ -585,8 +526,7 @@ private fun QuotaDetectionOverviewCard(
                     onClick = {
                         showBulkDisableConfirm = false
                         onToggleAllAccounts(false)
-                    },
-                    enabled = service.online && canToggleAll && enabledCount > 0
+                    }
                 ) {
                     Text("停用全部")
                 }
@@ -754,15 +694,13 @@ private fun AccountsQuotaSectionCard(
                     AccountQuotaItemCard(
                         acc = acc,
                         isActive = isActive,
-                        isBusy = uiState.busyAccountId == acc.id || acc.id in uiState.pendingAccountChanges,
-                        pendingEnabled = uiState.pendingAccountChanges[acc.id],
-                        toggleAllowed = uiState.service.online && uiState.bulkAccountTarget == null,
+                        isBusy = uiState.busyAccountId == acc.id,
                         expanded = expanded,
                         allModels = uiState.service.models,
                         policy = policy,
                         onToggleExpand = { onSetQuotaAccountsExpanded(setOf(acc.id), !expanded) },
                         onActivate = { onActivateAccount(acc.id) },
-                        onToggleEnabled = { onToggleAccount(acc.id, it) },
+                        onToggleEnabled = { onToggleAccount(acc.id, !acc.enabled) },
                         onDetect = { onDetectAccount(acc.id) },
                         onDelete = { onRequestDeleteAccount(acc) },
                         onGoToImport = onGoToImport
@@ -816,14 +754,12 @@ private fun AccountQuotaItemCard(
     acc: AccountSummary,
     isActive: Boolean,
     isBusy: Boolean,
-    pendingEnabled: Boolean?,
-    toggleAllowed: Boolean,
     expanded: Boolean,
     allModels: List<String>,
     policy: QuotaPolicySnapshot,
     onToggleExpand: () -> Unit,
     onActivate: () -> Unit,
-    onToggleEnabled: (Boolean) -> Unit,
+    onToggleEnabled: () -> Unit,
     onDetect: () -> Unit,
     onDelete: () -> Unit,
     onGoToImport: () -> Unit
@@ -1006,13 +942,7 @@ private fun AccountQuotaItemCard(
                         )
                     }
                 }
-                if (pendingEnabled != null) {
-                    Text(
-                        text = if (pendingEnabled) "启用中…" else "停用中…",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else if (isBusy) {
+                if (isBusy) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp
@@ -1020,8 +950,7 @@ private fun AccountQuotaItemCard(
                 } else {
                     Switch(
                         checked = acc.enabled,
-                        onCheckedChange = onToggleEnabled,
-                        enabled = toggleAllowed
+                        onCheckedChange = { onToggleEnabled() }
                     )
                 }
             }

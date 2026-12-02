@@ -61,7 +61,6 @@ import kotlinx.coroutines.launch
 data class OverlaySnapshot(
     val health: ProxyHealthState = ProxyHealthState.CHECKING,
     val changingProxy: Boolean = false,
-    val tavernStartPending: Boolean = false,
     val accountsLoaded: Boolean = false,
     val accountsReady: Boolean = false,
     val port: Int = 8080,
@@ -79,13 +78,13 @@ data class OverlaySnapshot(
 }
 
 object OverlayState {
-    private var startRequestToken: Pair<TermuxAction, String>? = null
+    private var startRequestToken: String? = null
 
-    internal fun prepareStartRequest(action: TermuxAction): String =
-        java.util.UUID.randomUUID().toString().also { startRequestToken = action to it }
+    internal fun prepareStartRequest(): String =
+        java.util.UUID.randomUUID().toString().also { startRequestToken = it }
 
-    internal fun consumeStartRequest(action: TermuxAction, token: String?): Boolean {
-        if (startRequestToken != (action to token)) return false
+    internal fun consumeStartRequest(token: String?): Boolean {
+        if (token == null || startRequestToken != token) return false
         startRequestToken = null
         return true
     }
@@ -239,7 +238,6 @@ class OverlayService : Service() {
     private var tutorialText: TextView? = null
     private var tutorialButton: TextView? = null
     private var tutorialAltButton: TextView? = null
-    private var startTavernButton: TextView? = null
     private var startProxyButton: TextView? = null
     private var detailsBox: LinearLayout? = null
     private var aiText: TextView? = null
@@ -478,16 +476,14 @@ class OverlayService : Service() {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             visibility = View.GONE
         }
-        val existingStartButtons = listOf(TermuxAction.START_TAVERN, TermuxAction.START_SERVICE).associateWith { action ->
-            TextView(this).apply {
-                text = action.title
-                setTextColor(Color.parseColor("#86EFAC"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding(dp(8), dp(6), dp(8), dp(4))
-                visibility = View.GONE
-                setOnClickListener { startServiceFromOverlay(action) }
-            }
+        val proxyStartBtn = TextView(this).apply {
+            text = TermuxAction.START_SERVICE.title
+            setTextColor(Color.parseColor("#86EFAC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(8), dp(6), dp(8), dp(4))
+            visibility = View.GONE
+            setOnClickListener { startServiceFromOverlay() }
         }
         val details = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -571,7 +567,7 @@ class OverlayService : Service() {
         full.addView(tutorial)
         full.addView(tutorialBtn)
         full.addView(tutorialAltBtn)
-        existingStartButtons.values.forEach { full.addView(it) }
+        full.addView(proxyStartBtn)
         full.addView(actionRow)
         full.addView(
             scroll,
@@ -722,8 +718,7 @@ class OverlayService : Service() {
             tutorialText = tutorial
             tutorialButton = tutorialBtn
             tutorialAltButton = tutorialAltBtn
-            startTavernButton = existingStartButtons[TermuxAction.START_TAVERN]
-            startProxyButton = existingStartButtons[TermuxAction.START_SERVICE]
+            startProxyButton = proxyStartBtn
             detailsBox = details
             aiText = ai
             elapsedText = elapsed
@@ -929,7 +924,6 @@ class OverlayService : Service() {
             deploymentPrefs.deploySucceeded || proxyEverOnline
         val allowStart = hasDeployment && !reportMode && !snapshot.deploying &&
             deploymentPrefs.deploymentId.isEmpty() && OverlayState.dependencySetup == null
-        startTavernButton?.visibility = if (allowStart && !snapshot.tavernStartPending) View.VISIBLE else View.GONE
         startProxyButton?.visibility = if (allowStart && !snapshot.online && !snapshot.changingProxy) View.VISIBLE else View.GONE
         applyOverlaySize()
     }
@@ -1415,17 +1409,15 @@ class OverlayService : Service() {
     }
 
     /** 已部署服务的启动请求由前台 App 接手并接续授权。 */
-    private fun startServiceFromOverlay(action: TermuxAction) {
-        val token = OverlayState.prepareStartRequest(action)
+    private fun startServiceFromOverlay() {
+        val token = OverlayState.prepareStartRequest()
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val extra = if (action == TermuxAction.START_TAVERN) MainActivity.EXTRA_START_TAVERN
-                else MainActivity.EXTRA_START_SERVICE
-            putExtra(extra, token)
+            putExtra(MainActivity.EXTRA_START_SERVICE, token)
         }
         runCatching { startActivity(intent) }.onFailure {
-            OverlayState.consumeStartRequest(action, token)
-            Toast.makeText(this, "请打开反代助手，在反代页" + action.title + "。", Toast.LENGTH_LONG).show()
+            OverlayState.consumeStartRequest(token)
+            Toast.makeText(this, "请打开反代助手，在反代页启动反代。", Toast.LENGTH_LONG).show()
         }
     }
 

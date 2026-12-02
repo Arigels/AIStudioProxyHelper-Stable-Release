@@ -44,10 +44,8 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -91,8 +89,6 @@ import com.aistudio.proxyhelper.ui.ImportScreen
 import com.aistudio.proxyhelper.ui.MainViewModel
 import com.aistudio.proxyhelper.ui.PermissionWizardDialog
 import com.aistudio.proxyhelper.ui.SetupScreen
-import com.aistudio.proxyhelper.ui.TERMUX_OVERLAY_SETTINGS_ACTION
-import com.aistudio.proxyhelper.ui.TERMUX_OVERLAY_SETTINGS_HINT
 import com.aistudio.proxyhelper.ui.TermuxActionHandoff
 import com.aistudio.proxyhelper.ui.UsageScreen
 import com.aistudio.proxyhelper.ui.theme.AIStudioProxyTheme
@@ -153,7 +149,7 @@ class MainActivity : ComponentActivity() {
         handleLaunchIntent(intent)
     }
 
-    /** 将悬浮窗请求转交给 ViewModel，反代操作进入反代页。 */
+    /** 将悬浮窗请求转交给 ViewModel，并切到反代页。 */
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
         val tab = intent.getIntExtra(EXTRA_TAB, -1)
@@ -164,18 +160,15 @@ class MainActivity : ComponentActivity() {
         val deploy = intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested
         val action = when {
             deploy -> TermuxAction.INSTALL_AND_START
-            OverlayState.consumeStartRequest(TermuxAction.START_SERVICE, intent.getStringExtra(EXTRA_START_SERVICE)) ->
+            OverlayState.consumeStartRequest(intent.getStringExtra(EXTRA_START_SERVICE)) ->
                 TermuxAction.START_SERVICE
-            OverlayState.consumeStartRequest(TermuxAction.START_TAVERN, intent.getStringExtra(EXTRA_START_TAVERN)) ->
-                TermuxAction.START_TAVERN
             else -> return
         }
         appViewModel.queueOverlayRequest(action)
         if (deploy) OverlayState.deployRequested = false
         intent.removeExtra(EXTRA_DEPLOY_NOW)
         intent.removeExtra(EXTRA_START_SERVICE)
-        intent.removeExtra(EXTRA_START_TAVERN)
-        if (action != TermuxAction.START_TAVERN) requestedTab = TAB_SETUP
+        requestedTab = TAB_SETUP
     }
 
     companion object {
@@ -190,7 +183,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_TAB = "extra_tab"
         const val EXTRA_DEPLOY_NOW = "extra_deploy_now"
         const val EXTRA_START_SERVICE = "extra_start_service"
-        const val EXTRA_START_TAVERN = "extra_start_tavern"
     }
 }
 
@@ -370,29 +362,6 @@ private fun AIStudioProxyApp(
         val msg = uiState.snackbarMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.consumeMessage()
-    }
-
-    val openTermuxOverlaySettings: () -> Unit = {
-        if (!EnvironmentChecker.openOverlayPermissionSettings(context, TermuxBridge.TERMUX_PACKAGE)) {
-            viewModel.showMessage("请手动打开系统设置，搜索「显示在其他应用上层」，选择 Termux 并允许。")
-        }
-    }
-    val tavernFeedback = uiState.tavernOperation.takeUnless { uiState.tavernStartPending }
-    val tavernOverlayPermissionRequired = uiState.tavernOverlayPermissionRequired
-    LaunchedEffect(tavernFeedback) {
-        val message = tavernFeedback?.result ?: return@LaunchedEffect
-        if (selectedTab == MainActivity.TAB_SETUP) return@LaunchedEffect
-        val result = if (tavernOverlayPermissionRequired) {
-            snackbarHostState.showSnackbar(
-                message = "$message $TERMUX_OVERLAY_SETTINGS_HINT",
-                actionLabel = TERMUX_OVERLAY_SETTINGS_ACTION,
-                withDismissAction = true,
-                duration = SnackbarDuration.Long
-            )
-        } else {
-            snackbarHostState.showSnackbar(message)
-        }
-        if (result == SnackbarResult.ActionPerformed) openTermuxOverlaySettings()
     }
 
     if (uiState.showVpnReminder) {
@@ -623,7 +592,6 @@ private fun AIStudioProxyApp(
                         onRequestTermuxPermission = requestTermuxPermission,
                         onConfigureTermux = configureTermux,
                         onOpenTermux = openOrDownloadTermux,
-                        onOpenTermuxOverlaySettings = openTermuxOverlaySettings,
                         onEndDeploy = viewModel::confirmDeployEnded,
                         onDependencyCommand = viewModel::runDependencyCommand,
                         onContinueDependencySetup = viewModel::continueDependencySetup,
@@ -649,8 +617,6 @@ private fun AIStudioProxyApp(
                             selectedTab = MainActivity.TAB_USAGE
                             viewModel.showMessage("已切到「解疑」页，向下滑到底部即可使用 AI 助手")
                         },
-                        onSaveTavernCommand = viewModel::saveTavernCommand,
-                        onClearTavernCommand = viewModel::clearTavernCommand,
                         onToggleOverlay = viewModel::toggleOverlay,
                         onOpenSecurityKeys = { viewModel.openSecurityKeyDialog(fromNetworkAlert = false) },
                         onDeleteApiKey = viewModel::deleteApiKey
@@ -658,7 +624,6 @@ private fun AIStudioProxyApp(
 
                     MainActivity.TAB_ACCOUNTS -> AccountsScreen(
                         uiState = uiState,
-                        onSetUsageRecording = viewModel::setUsageRecording,
                         onRefreshQuota = { viewModel.refreshQuotaDetection(showToast = true) },
                         onSetQuotaAccountsExpanded = viewModel::setQuotaAccountsExpanded,
                         onOpenConsole = {

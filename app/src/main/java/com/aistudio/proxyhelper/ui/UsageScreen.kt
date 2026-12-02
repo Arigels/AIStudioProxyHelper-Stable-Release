@@ -170,11 +170,11 @@ private fun ConnectClientContent(uiState: MainUiState) {
     // 连接酒馆步骤；插头用 emoji，圆形向下箭头用 drawable
     val arrowSize = with(LocalDensity.current) { 14.dp.toSp() }
     val hint = buildAnnotatedString {
-        append("① 点击上方蓝色地址直接复制，并启动酒馆\n")
+        append("① 点击上方地址复制，然后在 Termux 中启动酒馆\n")
         append("② 进入酒馆后，点击 🔌\n")
         append("③ API 选择聊天补全 / Chat Completion → 聊天补全来源选择 Google AI Studio → 点击反向代理右边的 ")
         appendInlineContent("down", "[向下箭头]")
-        append("\n④ 复制好的地址粘贴进代理服务器 URL 栏，剩下的部分随便填")
+        append("\n④ 将复制的本机反代地址粘贴到代理服务器 URL 栏")
     }
     BasicText(
         text = hint,

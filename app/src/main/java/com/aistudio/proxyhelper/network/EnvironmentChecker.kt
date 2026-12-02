@@ -69,12 +69,13 @@ object EnvironmentChecker {
      * 打开「显示在其他应用上层」（悬浮窗）授权页。
      * 清除设置任务栈，以免停留在旧页面。
      */
-    fun openOverlayPermissionSettings(context: Context, packageName: String = context.packageName): Boolean {
+    fun openOverlayPermissionSettings(context: Context): Boolean {
+        val pkg = context.packageName
         val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
         val candidates = listOf(
-            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$pkg")),
             Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
         )
         for (intent in candidates) {
             intent.addFlags(flags)

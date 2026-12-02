@@ -6,12 +6,12 @@ import com.aistudio.proxyhelper.data.ImportResult
 import com.aistudio.proxyhelper.data.ModelDailyQuotaDetail
 import com.aistudio.proxyhelper.data.ProxyHealthState
 import com.aistudio.proxyhelper.data.ProxySettings
+import com.aistudio.proxyhelper.data.GenerationUsage
 import com.aistudio.proxyhelper.data.QuotaPolicyResolver
 import com.aistudio.proxyhelper.data.QuotaPolicySnapshot
 import com.aistudio.proxyhelper.data.RecentRequest
 import com.aistudio.proxyhelper.data.ServiceStatus
-import com.aistudio.proxyhelper.data.TavernRecordsAvailability
-import com.aistudio.proxyhelper.data.TavernRequest
+import com.aistudio.proxyhelper.data.UsageRecordsAvailability
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -46,11 +46,6 @@ class ProxyApiClient {
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(4000, TimeUnit.MILLISECONDS)
         .writeTimeout(4000, TimeUnit.MILLISECONDS)
-        .build()
-
-    private val modelClient = probeClient.newBuilder()
-        .callTimeout(40, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
         .build()
 
     private val quickClient = probeClient.newBuilder()
@@ -139,9 +134,7 @@ class ProxyApiClient {
                         .get()
                         .build()
                     probeClient.newCall(req).execute().use { resp ->
-                        val readAuthFailure = resp.code == 401 && path == "/config" ||
-                            (resp.code == 401 || resp.code == 403) && path == "/rotation"
-                        if (resp.isSuccessful || readAuthFailure) read(resp)
+                        if (resp.isSuccessful || resp.code == 401 && path == "/config") read(resp)
                         resp.isSuccessful || allowMissing && resp.code == 404
                     }
                 }.getOrDefault(false)
@@ -216,15 +209,10 @@ class ProxyApiClient {
             }
 
             var rotationEnabled = false
-            var tavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE
-            var usageRecordingEnabled: Boolean? = null
-            var tavernRecentRequests = emptyList<TavernRequest>()
+            var usageRecordsAvailability = UsageRecordsAvailability.UNAVAILABLE
+            var recentGenerationUsage = emptyList<GenerationUsage>()
             val rotationByAccount = mutableMapOf<String, JSONObject>()
             readDetail("/rotation") { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    tavernRecordsAvailability = TavernRecordsAvailability.UNAUTHORIZED
-                    return@readDetail
-                }
                 val obj = JSONObject(resp.body?.string().orEmpty())
                 rotationEnabled = obj.optBoolean("enabled", false)
                 val accObj = obj.optJSONObject("accounts")
@@ -235,28 +223,28 @@ class ProxyApiClient {
                         accObj.optJSONObject(k)?.let { rotationByAccount[k] = it }
                     }
                 }
-                if (obj.has("tavern_recent_requests")) {
-                    val records = obj.getJSONArray("tavern_recent_requests")
-                    tavernRecentRequests = List(minOf(records.length(), 5)) { index ->
-                        val record = records.getJSONObject(index)
-                        TavernRequest(
-                            completedAtMs = record.getLong("completed_at_ms"),
-                            durationMs = record.getLong("duration_ms"),
-                            inputTokens = if (record.isNull("input_tokens")) null else record.getLong("input_tokens"),
-                            outputTokens = if (record.isNull("output_tokens")) null else record.getLong("output_tokens")
-                        )
+                val usageKey = "recent_generation_usage"
+                if (!obj.has(usageKey)) {
+                    usageRecordsAvailability = UsageRecordsAvailability.UNSUPPORTED
+                } else {
+                    val records = obj.optJSONArray(usageKey)
+                    val parsed = records?.let {
+                        runCatching {
+                            List<GenerationUsage>(minOf(it.length(), 5)) { index ->
+                                val record = it.getJSONObject(index)
+                                GenerationUsage(
+                                    completedAtMs = record.getLong("completed_at_ms"),
+                                    durationMs = record.getLong("duration_ms"),
+                                    inputTokens = if (record.isNull("input_tokens")) null else record.getLong("input_tokens"),
+                                    outputTokens = if (record.isNull("output_tokens")) null else record.getLong("output_tokens")
+                                )
+                            }
+                        }.getOrNull()
                     }
-                }
-                val supported = obj.opt("usage_recording_supported")
-                val enabled = obj.opt("usage_recording_enabled")
-                if (supported == true && enabled is Boolean && obj.has("tavern_recent_requests")) {
-                    usageRecordingEnabled = enabled
-                    tavernRecordsAvailability = TavernRecordsAvailability.AVAILABLE
-                } else if (supported == false ||
-                    (obj.opt("enabled") is Boolean && !obj.has("usage_recording_supported") &&
-                        !obj.has("usage_recording_enabled"))
-                ) {
-                    tavernRecordsAvailability = TavernRecordsAvailability.UNSUPPORTED
+                    if (parsed != null) {
+                        recentGenerationUsage = parsed
+                        usageRecordsAvailability = UsageRecordsAvailability.AVAILABLE
+                    }
                 }
             }
 
@@ -353,84 +341,51 @@ class ProxyApiClient {
                 }
             }
 
+            // 4. Check /v1beta/models
+            ensureActive()
+            val models = mutableListOf<String>()
+            val modelsLoaded = runCatching {
+                val apiKey = apiKeys.firstOrNull()?.key
+                    ?: settings.webPassword.takeIf { it.isNotBlank() }
+                    ?: settings.apiTestKey
+                val req = Request.Builder()
+                    .url("$base/v1beta/models")
+                    .header("x-goog-api-key", apiKey)
+                    .get()
+                    .build()
+                probeClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val arr = JSONObject(resp.body?.string().orEmpty()).getJSONArray("models")
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        val name = m.optCleanString("name").removePrefix("models/")
+                        if (name.isNotBlank()) models.add(name)
+                    }
+                    true
+                }
+            }.getOrDefault(false)
+
             ServiceStatus(
                 accountsLoaded = accountsLoaded,
+                modelsLoaded = modelsLoaded,
                 signerReady = signerReady,
                 signerRunning = signerRunning,
                 authEnabled = authEnabled,
                 accounts = accounts,
                 activeAccountId = activeAccountId,
                 rotationEnabled = rotationEnabled,
-                tavernRecordsAvailability = tavernRecordsAvailability,
-                usageRecordingEnabled = usageRecordingEnabled,
-                tavernRecentRequests = tavernRecentRequests,
+                usageRecordsAvailability = usageRecordsAvailability,
+                recentGenerationUsage = recentGenerationUsage,
                 quotaPolicy = quotaPolicy,
                 apiKeys = apiKeys,
+                models = models,
                 lastError = when {
                     authError != null -> "暂无法读取反代明细。$authError"
-                    detailsUnavailable -> "暂无法读取反代明细"
+                    detailsUnavailable || !modelsLoaded -> "暂无法读取反代明细"
                     else -> null
                 },
                 lastCheckedAt = System.currentTimeMillis()
             )
-        }
-
-    suspend fun fetchModels(settings: ProxySettings, managementKey: String?): List<String>? {
-        val apiKey = managementKey
-            ?: settings.webPassword.takeIf { it.isNotBlank() }
-            ?: settings.apiTestKey
-        val request = runCatching {
-            Request.Builder()
-                .url("${settings.localBaseUrl}/v1beta/models")
-                .header("x-goog-api-key", apiKey)
-                .get()
-                .build()
-        }.getOrNull() ?: return null
-        return suspendCancellableCoroutine { continuation ->
-            val call = modelClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    continuation.resume(null)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    val models = runCatching<List<String>?> {
-                        response.use {
-                            if (!it.isSuccessful) return@use null
-                            val entries = JSONObject(it.body?.string().orEmpty()).getJSONArray("models")
-                            buildList<String> {
-                                for (i in 0 until entries.length()) {
-                                    val model = entries.optJSONObject(i) ?: continue
-                                    val name = model.optCleanString("name").removePrefix("models/")
-                                    if (name.isNotBlank()) add(name)
-                                }
-                            }
-                        }
-                    }.getOrNull()
-                    continuation.resume(models)
-                }
-            })
-        }
-    }
-
-    suspend fun setUsageRecording(settings: ProxySettings, enabled: Boolean): Boolean? =
-        withContext(Dispatchers.IO) {
-            val url = "${settings.localBaseUrl}/config/usage-recording"
-            if (!isLoopbackUrl(url)) return@withContext null
-            val body = JSONObject().put("enabled", enabled).toString().toRequestBody(jsonMediaType)
-            val request = Request.Builder()
-                .url(url)
-                .applyWebAuth(settings)
-                .header("Accept", "application/json")
-                .put(body)
-                .build()
-            runCatching {
-                probeClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    JSONObject(response.body?.string().orEmpty()).opt("usage_recording_enabled") as? Boolean
-                }
-            }.getOrNull()
         }
 
     suspend fun importCookiesDirect(
@@ -581,10 +536,12 @@ class ProxyApiClient {
     suspend fun toggleAccount(
         settings: ProxySettings,
         accountId: String,
-        enabled: Boolean
-    ): Pair<Boolean?, String> = withContext(Dispatchers.IO) {
+        enabled: Boolean? = null
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val encoded = android.net.Uri.encode(accountId, "@._-")
-        val payload = JSONObject().put("enabled", enabled)
+        val payload = JSONObject().apply {
+            if (enabled != null) put("enabled", enabled)
+        }
         val req = Request.Builder()
             .url("${settings.localBaseUrl}/api/accounts/$encoded/toggle")
             .applyWebAuth(settings)
@@ -595,20 +552,14 @@ class ProxyApiClient {
                 val body = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
                     val obj = runCatching { JSONObject(body) }.getOrNull()
-                    val confirmed = obj?.let {
-                        if (it.opt("id") == accountId) it.opt("enabled") as? Boolean else null
-                    }
-                    confirmed to when (confirmed) {
-                        true -> "账号已启用"
-                        false -> "账号已停用"
-                        null -> "暂无法确认账号状态，请稍后查看"
-                    }
+                    val nowEnabled = obj?.optBoolean("enabled", enabled ?: true) ?: true
+                    true to if (nowEnabled) "账号已启用" else "账号已停用"
                 } else {
-                    null to extractErrorMessage(body, resp.code)
+                    false to extractErrorMessage(body, resp.code)
                 }
             }
-        } catch (e: IOException) {
-            null to (e.message ?: "切换账号状态失败")
+        } catch (e: Exception) {
+            false to (e.message ?: "切换账号状态失败")
         }
     }
 

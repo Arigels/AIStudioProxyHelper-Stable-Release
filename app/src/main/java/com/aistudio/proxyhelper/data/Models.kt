@@ -160,16 +160,15 @@ data class TermuxOperation(
     val result: String = "正在等待 Termux 执行。"
 )
 
-data class TavernRequest(
+data class GenerationUsage(
     val completedAtMs: Long,
     val durationMs: Long,
     val inputTokens: Long?,
     val outputTokens: Long?
 )
 
-enum class TavernRecordsAvailability {
+enum class UsageRecordsAvailability {
     UNAVAILABLE,
-    UNAUTHORIZED,
     UNSUPPORTED,
     AVAILABLE
 }
@@ -190,9 +189,8 @@ data class ServiceStatus(
     val health: ProxyHealthState = ProxyHealthState.CHECKING,
     val accountsLoaded: Boolean = false,
     val modelsLoaded: Boolean = false,
-    val tavernRecordsAvailability: TavernRecordsAvailability = TavernRecordsAvailability.UNAVAILABLE,
-    val usageRecordingEnabled: Boolean? = null,
-    val tavernRecentRequests: List<TavernRequest> = emptyList()
+    val usageRecordsAvailability: UsageRecordsAvailability = UsageRecordsAvailability.UNAVAILABLE,
+    val recentGenerationUsage: List<GenerationUsage> = emptyList()
 ) {
     val online: Boolean get() = health == ProxyHealthState.ONLINE
 }
@@ -209,40 +207,20 @@ enum class RuntimeAction(val argument: String) {
     UNINSTALL_WAKE("uninstall-wake"),
     SILENT_ON("silent-on"),
     SILENT_OFF("silent-off"),
-    INSTALL_MPV("install-mpv"),
-    PREPARE("prepare"),
-    AUTOSTART("autostart"),
+    INSTALL("install"),
     UNINSTALL("uninstall")
 }
 
 enum class RuntimePlayback { ON, OFF, UNKNOWN }
-enum class RuntimeInstall {
-    NEEDS_MPV, INSTALLING_MPV, MPV_FAILED, NEEDS_SCRIPT, NEEDS_AUTOSTART,
-    INSTALLED, REMOVE_PENDING, EXTERNAL, OTHER, UNKNOWN
-}
+enum class RuntimeInstall { ABSENT, INSTALLED, RUNNING, FAILED, REMOVE_PENDING }
 
 data class RuntimeReport(
-    val wakeInstalled: Boolean?,
+    val wakeInstalled: Boolean,
     val silentEnabled: Boolean?,
     val playback: RuntimePlayback,
     val install: RuntimeInstall,
-    val mpvAvailable: Boolean,
-    val wakeRefreshOk: Boolean?,
-    val failure: String?
-) {
-    fun allows(action: RuntimeAction): Boolean = when (action) {
-        RuntimeAction.STATUS -> true
-        RuntimeAction.INSTALL_WAKE -> wakeInstalled == false
-        RuntimeAction.UNINSTALL_WAKE -> wakeInstalled == true
-        RuntimeAction.INSTALL_MPV -> install == RuntimeInstall.NEEDS_MPV || install == RuntimeInstall.MPV_FAILED
-        RuntimeAction.PREPARE -> install == RuntimeInstall.NEEDS_SCRIPT
-        RuntimeAction.AUTOSTART -> install == RuntimeInstall.NEEDS_AUTOSTART
-        RuntimeAction.SILENT_ON -> install == RuntimeInstall.INSTALLED &&
-            silentEnabled == false && playback == RuntimePlayback.OFF
-        RuntimeAction.SILENT_OFF -> install == RuntimeInstall.INSTALLED && silentEnabled == true
-        RuntimeAction.UNINSTALL -> install == RuntimeInstall.INSTALLED || install == RuntimeInstall.REMOVE_PENDING
-    }
-}
+    val installPhase: String? = null
+)
 
 data class PublicNetworkRisk(
     val key: String,
@@ -265,10 +243,6 @@ enum class TermuxAction(
     START_SERVICE(
         title = "启动反代",
         subtitle = "执行 bash start.sh --port，拉起 FastAPI 网关与本地 IPC 签名器"
-    ),
-    START_TAVERN(
-        title = "启动酒馆",
-        subtitle = "在独立的 Termux 会话中执行已保存的酒馆指令"
     ),
     STOP_SERVICE(
         title = "停止反代",

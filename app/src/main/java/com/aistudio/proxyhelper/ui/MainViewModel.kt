@@ -36,7 +36,6 @@ import com.aistudio.proxyhelper.termux.TermuxBridge
 import com.aistudio.proxyhelper.termux.TermuxCommandOutcome
 import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
 import com.aistudio.proxyhelper.termux.TermuxRuntimeResult
-import com.aistudio.proxyhelper.termux.TermuxDispatchResult
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -51,8 +50,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-
-enum class ModelListState { IDLE, LOADING, CURRENT, UNAVAILABLE }
 
 enum class TermuxExternalCallState { UNKNOWN, DISABLED, UNCONFIRMED, READY }
 
@@ -91,8 +88,17 @@ data class DependencySetup(
     }
 }
 
-internal const val MPV_INSTALL_FAILED = "mpv 安装失败。请确认 VPN 已连接、Termux 软件源可访问，再重试。"
-internal const val SILENT_UNINSTALL_FAILED = "静音保活尚未卸载完成。请重试卸载。"
+internal fun runtimeInstallFailureMessage(installPhase: String?): String {
+    val phase = when (installPhase) {
+        "migration" -> "未能停止旧播放器"
+        "update" -> "未能更新 Termux 软件包索引"
+        "install" -> "未能安装 SoX 和 play-audio"
+        "audio" -> "未能生成或验证 WAV"
+        "startup" -> "未能设置 Termux 自动启动"
+        else -> "安装过程中发生错误"
+    }
+    return "静音播放器未能安装。$phase。点击『重试安装』。"
+}
 
 data class MainUiState(
     val settings: ProxySettings = ProxySettings(),
@@ -108,6 +114,7 @@ data class MainUiState(
     val deploymentOperation: TermuxOperation? = null,
     val awaitingConfirmation: Boolean = false,
     val deployMessage: String = "",
+    val maintenanceMessage: String = "",
     val deploying: Boolean = false,
     val dependencySetup: DependencySetup? = null,
     val deployError: String? = null,
@@ -138,22 +145,16 @@ data class MainUiState(
     val runtimeReport: RuntimeReport? = null,
     val runtimeAction: RuntimeAction? = null,
     val runtimeFeedback: String? = null,
-    val runtimeFeedbackAction: RuntimeAction? = null,
+    val runtimeFailedAction: RuntimeAction? = null,
     val runtimeQueryFailed: Boolean = false,
     val publicNetworkAlert: PublicNetworkRisk? = null,
     val showSecurityKeyDialog: Boolean = false,
     val savingSecurityKeys: Boolean = false,
     val quotaChecking: Boolean = false,
-    val savingUsageRecording: Boolean = false,
     val expandedQuotaAccountIds: Set<String> = emptySet(),
     val busyAccountId: String? = null,
-    val pendingAccountChanges: Map<String, Boolean> = emptyMap(),
-    val bulkAccountTarget: Boolean? = null,
-    val modelListState: ModelListState = ModelListState.IDLE,
-    val tavernStartCommand: String = "",
-    val tavernOperation: TermuxOperation? = null,
-    val tavernOverlayPermissionRequired: Boolean = false,
-    val tavernStartPending: Boolean = false,
+    /** 账号批量启用 / 停用进行中：入口按钮置灰，避免重复触发 */
+    val bulkToggling: Boolean = false,
     val proxyOperation: TermuxOperation? = null,
     val visibleProxyStartId: String? = null,
     /** 最近一次网络结论；null 表示网络正常或尚未判定，不显示提示 */
@@ -177,10 +178,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val ACTION_DISPATCH_POLL_INTERVAL_MS = 1500L
         private const val ACTION_DISPATCH_TIMEOUT_MS = 20_000L
+        private const val INSTALL_CONFIRM_AFTER_MS = 30 * 60_000L
         private const val PROXY_PORT_CONFLICT = ProxyHealthState.PORT_CONFLICT_MESSAGE
         private const val PROXY_UNCONFIRMED = "暂无法确认反代启停结果。请在 Termux 检查对应会话后重试。"
         private const val TERMUX_PROBE_UNCONFIRMED = "未收到 Termux 检测结果，请重新检测。"
         private const val DEPLOY_UNCONFIRMED = "尚未确认部署结果。请打开 Termux 查看原会话，确认原请求已结束或取消后再重试。"
+        private const val RUNTIME_PERMISSION_FAILED = "现象：未能操作后台运行选项。\n原因：Termux 授权或外部调用不可用。\n下一步：返回「反代」页检查 Termux 授权后重试。"
         private const val RUNTIME_UNCONFIRMED = "现象：暂时无法确认执行结果。\n原因：Termux 未返回可核实的状态。\n下一步：打开 Termux 检查是否正常运行，再返回「反代」页查看。"
         private const val RUNTIME_COMMAND_FAILED = "现象：Termux 未能完成操作。\n原因：后台命令执行失败。\n下一步：打开 Termux 检查环境，返回后重试。"
         private const val START_PERMISSION_REQUIRED =
@@ -189,12 +192,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "Termux 拒绝启动请求。外部调用未开启。请在 Termux 启用外部调用后重试。"
         private const val TERMUX_FOREGROUND_FAILED =
             "Termux 未切到前台。系统可能限制了切换。请点击 Termux 通知继续，或复制命令后手动运行。"
-        private const val TAVERN_OVERLAY_REQUIRED = "请允许 Termux 显示在其他应用上层，返回后再点启动。"
         private const val TERMUX_OVERLAY_REQUIRED = "请在系统设置中允许 Termux 显示在其他应用上层，再试一次。"
         private const val PROXY_ALREADY_ONLINE = "反代已在运行"
         private const val START_CLICK_INTERVAL_MS = 750L
         private const val START_HEALTH_MAX_AGE_MS = 12_000L
-        private const val MODEL_REFRESH_INTERVAL_MS = 60_000L
     }
 
     private val settingsRepo = SettingsRepository(application)
@@ -214,6 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+    private var maintenanceJob: Job? = null
     private var runtimeStatusJob: Job? = null
     private var runtimeStatusGeneration = 0L
     // 状态刷新、在途请求和启停代次均由主线程协程协调。
@@ -221,15 +223,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val healthProbes = mutableMapOf<String, Deferred<ProxyHealthState>>()
     private var statusRefresh: Deferred<Unit>? = null
     private var detailsRefresh: Deferred<ServiceStatus?>? = null
-    private var modelRefresh: Job? = null
-    private var modelRequestedAt: Long? = null
-    private var modelManagementKey: String? = null
     private var confirmedOnlineAt: Long? = null
+    private var quotaDetectionSequence = 0L
     private var dependencyJob: Job? = null
-    private data class VisibleCommand(val action: TermuxAction, val tavernCommand: String? = null)
-
-    private var pendingStart: VisibleCommand? = null
-    private var grantedStart: VisibleCommand? = null
+    private var pendingStart: TermuxAction? = null
+    private var grantedStart: TermuxAction? = null
     private val lastStartClicks = mutableMapOf<TermuxAction, Long>()
     private val startResultJobs = mutableMapOf<String, Job>()
     private var deploymentSettings: ProxySettings? = null
@@ -253,8 +251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             canDrawOverlays = android.provider.Settings.canDrawOverlays(application),
             overlayRunning = OverlayService.isRunning,
             deploySucceeded = settingsRepo.deploySucceeded,
-            clientConnectionConfirmed = settingsRepo.clientConnectionConfirmed,
-            tavernStartCommand = settingsRepo.getTavernStartCommand()
+            clientConnectionConfirmed = settingsRepo.clientConnectionConfirmed
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -350,7 +347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (pending == null) {
             checkTermuxExternalCall()
         } else if (!granted) {
-            showVisibleCommandResult(pending.action, START_PERMISSION_REQUIRED)
+            showVisibleCommandResult(START_PERMISSION_REQUIRED)
         } else if (foreground) {
             dispatchVisibleStart(pending)
         } else {
@@ -423,29 +420,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         serviceGeneration++
         healthProbes.clear()
         statusRefresh = null
-        cancelServiceDetails()
-        cancelModelRefresh()
-        _uiState.update { state ->
-            state.copy(pendingAccountChanges = emptyMap(), bulkAccountTarget = null)
-        }
-    }
-
-    private fun cancelServiceDetails() {
         detailsRefresh?.cancel()
         detailsRefresh = null
-    }
-
-    private fun cancelModelRefresh() {
-        modelRefresh?.cancel()
-        modelRefresh = null
-        modelRequestedAt = null
-        modelManagementKey = null
-        _uiState.update { state ->
-            state.copy(
-                service = state.service.copy(modelsLoaded = false, models = emptyList()),
-                modelListState = ModelListState.IDLE
-            )
-        }
     }
 
     private fun blocksServicePolling(): Boolean =
@@ -481,7 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             applyProxyHealth(settings, health)
             if (health == ProxyHealthState.ONLINE) {
-                refreshServiceDetails(settings, generation, currentAttempt, loadModels = true)
+                refreshServiceDetails(settings, generation, currentAttempt)
             } else if (!silent || wasOnline) {
                 judgeNetworkOnce()
             }
@@ -495,74 +471,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         generation == serviceGeneration && settings === _uiState.value.settings &&
             attempt == settingsRepo.deploymentId && !blocksServicePolling()
 
-    private fun refreshServiceDetails(
-        settings: ProxySettings,
-        generation: Long,
-        attempt: String,
-        loadModels: Boolean = false
-    ): Deferred<ServiceStatus?> {
-        detailsRefresh?.takeIf { it.isActive }?.let { return it }
-        return viewModelScope.async<ServiceStatus?>(start = CoroutineStart.LAZY) {
+    private fun refreshServiceDetails(settings: ProxySettings, generation: Long, attempt: String) {
+        if (detailsRefresh?.isActive == true) return
+        detailsRefresh = viewModelScope.async(start = CoroutineStart.LAZY) {
             val details = apiClient.fetchServiceDetails(settings)
-            val state = _uiState.value
-            if (!isCurrentRefresh(settings, generation, attempt) || !state.service.online) return@async null
-            val managementKey = details.apiKeys.firstOrNull()?.key
-            if (modelRefresh != null && (details.lastError == null || managementKey != null) &&
-                managementKey != modelManagementKey
-            ) {
-                cancelModelRefresh()
-            }
             val current = _uiState.value.service
-            val pendingValues = current.accounts
-                .filter { it.id in state.pendingAccountChanges }
-                .associate { it.id to it.enabled }
-            val accounts = details.accounts.map { account ->
-                pendingValues[account.id]?.let { account.copy(enabled = it) } ?: account
-            }
-            val status = details.copy(
-                health = current.health,
-                checking = current.checking,
-                accounts = accounts,
-                models = current.models,
-                modelsLoaded = current.modelsLoaded
-            )
+            if (!isCurrentRefresh(settings, generation, attempt) || !current.online) return@async null
+            val status = details.copy(health = current.health, checking = current.checking)
             if (status.accounts.isNotEmpty()) markImportConfirmed()
             _uiState.update { it.copy(service = status) }
             updateOverlaySnapshot(status)
-            if (loadModels) refreshModels(settings, generation, attempt)
             status
-        }.also {
-            detailsRefresh = it
-            it.start()
         }
-    }
-
-    private fun refreshModels(settings: ProxySettings, generation: Long, attempt: String, force: Boolean = false) {
-        val state = _uiState.value
-        if (!state.service.online || modelRefresh?.isActive == true ||
-            !isCurrentRefresh(settings, generation, attempt)
-        ) return
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (!force && modelRequestedAt?.let { now - it < MODEL_REFRESH_INTERVAL_MS } == true) return
-        modelRequestedAt = now
-        val managementKey = state.service.apiKeys.firstOrNull()?.key
-            ?: modelManagementKey.takeIf { state.service.lastError != null }
-        modelManagementKey = managementKey
-        _uiState.update { it.copy(modelListState = ModelListState.LOADING) }
-        modelRefresh = viewModelScope.launch {
-            val models = apiClient.fetchModels(settings, managementKey)
-            if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return@launch
-            _uiState.update { current ->
-                if (models == null) {
-                    current.copy(modelListState = ModelListState.UNAVAILABLE)
-                } else {
-                    current.copy(
-                        modelListState = ModelListState.CURRENT,
-                        service = current.service.copy(models = models, modelsLoaded = true)
-                    )
-                }
-            }
-        }
+        detailsRefresh?.start()
     }
 
     private fun updateOverlaySnapshot(status: ServiceStatus) {
@@ -620,7 +541,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlaySnapshot(
                 health = status.health,
                 changingProxy = changingProxy,
-                tavernStartPending = state.tavernStartPending,
                 accountsLoaded = status.accountsLoaded,
                 accountsReady = status.accounts.isNotEmpty(),
                 port = state.settings.port,
@@ -681,27 +601,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.runtimeAction != null || runtimeStatusJob?.isActive == true) return
         val generation = runtimeStatusGeneration
         runtimeStatusJob = viewModelScope.launch {
-            do {
-                val result = TermuxBridge.runRuntimeCommand(getApplication(), RuntimeAction.STATUS, 10_000L)
-                if (generation != runtimeStatusGeneration) return@launch
-                val report = result.report
-                _uiState.update { state ->
-                    val recovered = when (state.runtimeFeedbackAction) {
-                        RuntimeAction.INSTALL_MPV -> report?.install == RuntimeInstall.NEEDS_SCRIPT
-                        RuntimeAction.UNINSTALL -> report?.install == RuntimeInstall.NEEDS_MPV &&
-                            state.runtimeFeedback == SILENT_UNINSTALL_FAILED
-                        else -> false
-                    }
-                    state.copy(
-                        runtimeReport = report,
-                        runtimeQueryFailed = report == null,
-                        runtimeFeedbackAction = state.runtimeFeedbackAction.takeUnless { recovered },
-                        runtimeFeedback = state.runtimeFeedback.takeUnless { recovered }
-                    )
-                }
-                if (report?.install != RuntimeInstall.INSTALLING_MPV || !foreground) break
-                delay(4_000L)
-            } while (foreground)
+            val result = TermuxBridge.runRuntimeCommand(getApplication(), RuntimeAction.STATUS, 10_000L)
+            if (generation != runtimeStatusGeneration) return@launch
+            val report = result.report
+            _uiState.update {
+                val recoveredInstall = it.runtimeFailedAction == RuntimeAction.INSTALL &&
+                    report?.install == RuntimeInstall.INSTALLED
+                it.copy(
+                    runtimeReport = report,
+                    runtimeQueryFailed = report == null,
+                    runtimeFailedAction = it.runtimeFailedAction.takeUnless { recoveredInstall },
+                    runtimeFeedback = it.runtimeFeedback.takeUnless { recoveredInstall }
+                )
+            }
         }
     }
 
@@ -710,68 +622,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshRuntimeStatus()
             return
         }
-        val state = _uiState.value
-        if (state.runtimeAction != null || state.runtimeReport?.allows(action) != true) return
+        if (_uiState.value.runtimeAction != null) return
+        val label = when (action) {
+            RuntimeAction.INSTALL_WAKE -> "安装唤醒锁"
+            RuntimeAction.UNINSTALL_WAKE -> "卸载唤醒锁"
+            RuntimeAction.SILENT_ON -> "开启静音保活"
+            RuntimeAction.SILENT_OFF -> "关闭静音保活"
+            RuntimeAction.INSTALL -> "安装静音保活"
+            RuntimeAction.UNINSTALL -> "卸载静音保活"
+            RuntimeAction.STATUS -> return
+        }
         runtimeStatusGeneration++
-        runtimeStatusJob?.cancel()
-        runtimeStatusJob = null
         val outputId = java.util.UUID.randomUUID().toString()
         _uiState.update {
-            it.copy(runtimeAction = action, runtimeFeedback = null, runtimeFeedbackAction = null)
+            it.copy(
+                runtimeAction = action,
+                runtimeFeedback = null,
+                runtimeFailedAction = null
+            )
         }
         viewModelScope.launch {
-            val timeout = if (action == RuntimeAction.INSTALL_MPV) 15_000L else 25_000L
-            val result = TermuxBridge.runRuntimeCommand(getApplication(), action, timeout, outputId)
-            val message = runtimeActionMessage(action, result)
+            val result = TermuxBridge.runRuntimeCommand(
+                getApplication(), action, if (action == RuntimeAction.INSTALL) 120_000L else 20_000L, outputId
+            )
+            val failure = runtimeFailureMessage(action, label, result)
+            val summary = failure ?: when (action) {
+                RuntimeAction.INSTALL_WAKE -> "唤醒锁自动申请已安装。"
+                RuntimeAction.UNINSTALL_WAKE -> "已取消自动申请唤醒锁。"
+                RuntimeAction.SILENT_ON -> "静音保活已开启。"
+                RuntimeAction.SILENT_OFF -> "静音保活已停止播放。"
+                RuntimeAction.INSTALL -> "静音保活已安装。"
+                RuntimeAction.UNINSTALL -> "静音保活已卸载。"
+                RuntimeAction.STATUS -> error("Unexpected status operation")
+            }
+            // A status already dispatched can finish, but its generation cannot overwrite this action.
+            runtimeStatusJob?.join()
             _uiState.update {
                 it.copy(
                     runtimeReport = result.report,
-                    runtimeQueryFailed = result.report == null,
                     runtimeAction = null,
-                    runtimeFeedback = message,
-                    runtimeFeedbackAction = action.takeIf { message != null }
+                    runtimeFeedback = summary,
+                    runtimeFailedAction = action.takeIf { failure != null }
                 )
             }
             refreshRuntimeStatus()
         }
     }
 
-    private fun runtimeActionMessage(action: RuntimeAction, result: TermuxRuntimeResult): String? {
+    private fun runtimeFailureMessage(action: RuntimeAction, label: String, result: TermuxRuntimeResult): String? {
         val report = result.report
-        if (result.accessUnavailable) {
-            return "请授权 Termux 外部调用，重新检测后再试。"
+        val verified = report != null && !result.commandFailed && when (action) {
+            RuntimeAction.INSTALL_WAKE -> report.wakeInstalled
+            RuntimeAction.UNINSTALL_WAKE -> !report.wakeInstalled
+            RuntimeAction.INSTALL -> report.install == RuntimeInstall.INSTALLED
+            RuntimeAction.UNINSTALL -> report.install == RuntimeInstall.ABSENT && report.playback == RuntimePlayback.OFF
+            RuntimeAction.SILENT_ON -> report.silentEnabled == true && report.playback == RuntimePlayback.ON
+            RuntimeAction.SILENT_OFF -> report.silentEnabled == false && report.playback == RuntimePlayback.OFF
+            RuntimeAction.STATUS -> false
         }
-        if (report != null && !result.commandFailed) {
-            when (action) {
-                RuntimeAction.INSTALL_WAKE -> if (report.wakeInstalled == true) return "唤醒锁自动申请已安装。"
-                RuntimeAction.UNINSTALL_WAKE -> if (report.wakeInstalled == false) return "已取消自动申请唤醒锁。"
-                RuntimeAction.INSTALL_MPV -> if (report.install == RuntimeInstall.NEEDS_SCRIPT) return null
-                RuntimeAction.PREPARE -> if (report.install == RuntimeInstall.NEEDS_AUTOSTART) return null
-                RuntimeAction.AUTOSTART, RuntimeAction.SILENT_ON ->
-                    if (report.silentEnabled == true && report.playback == RuntimePlayback.ON) return null
-                RuntimeAction.SILENT_OFF ->
-                    if (report.silentEnabled == false && report.playback == RuntimePlayback.OFF) return null
-                RuntimeAction.UNINSTALL ->
-                    if (report.install == RuntimeInstall.NEEDS_MPV && report.playback == RuntimePlayback.OFF) {
-                        return "静音保活已卸载。"
-                    }
-                RuntimeAction.STATUS -> return null
-            }
+        if (verified) return null
+        if (action == RuntimeAction.INSTALL) {
+            return runtimeInstallFailureMessage(report?.installPhase)
         }
-        if (report?.install == RuntimeInstall.INSTALLING_MPV && action == RuntimeAction.INSTALL_MPV) return null
-        if (report == null && !result.commandFailed) return RUNTIME_UNCONFIRMED
-        return when (report?.failure) {
-            "busy" -> "Termux 正在处理保活设置。请重新检测后再试。"
-            "state" -> "静音保活状态已变化。请重新检测。"
-            "startup" -> "未能设置 Bash 自启动。请检查 Termux 的 Bash 启动文件是否可写，再重试。"
-            else -> when (action) {
-                RuntimeAction.INSTALL_MPV -> MPV_INSTALL_FAILED
-                RuntimeAction.PREPARE -> "未能准备保活脚本和音轨。请重新检测后重试。"
-                RuntimeAction.AUTOSTART, RuntimeAction.SILENT_ON -> "静音保活未能开始播放。请重新检测后重试。"
-                RuntimeAction.SILENT_OFF -> "暂无法确认静音保活已停止。请重新检测后重试。"
-                RuntimeAction.UNINSTALL -> SILENT_UNINSTALL_FAILED
-                else -> RUNTIME_COMMAND_FAILED
-            }
+        if (action == RuntimeAction.UNINSTALL) {
+            return "静音保活未能完全卸载。请确认 Termux 已授权，再重试卸载。"
+        }
+        return when {
+            result.accessUnavailable -> RUNTIME_PERMISSION_FAILED
+            result.exitCode != null && result.exitCode != 0 ->
+                "${label}失败（退出码 ${result.exitCode}）。请在 Termux 查看对应会话后重试。"
+            result.commandFailed -> RUNTIME_COMMAND_FAILED
+            else -> RUNTIME_UNCONFIRMED
         }
     }
 
@@ -874,15 +795,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            if (_uiState.value.settings !== oldSettings) {
-                _uiState.update { it.copy(savingSecurityKeys = false) }
-                return@launch
-            }
             val updated = oldSettings.copy(
                 webPassword = cleanPwd,
                 apiTestKey = cleanApiKey.ifBlank { cleanPwd }.ifBlank { oldSettings.apiTestKey }
             )
-            invalidateServiceRefresh()
             settingsRepo.save(updated)
 
             val needRestart = serviceOnline &&
@@ -914,10 +830,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val currentSettings = _uiState.value.settings
             val (ok, msg, item) = apiClient.createApiKey(currentSettings, name, customKey)
-            if (_uiState.value.settings !== currentSettings) return@launch
             if (ok && item != null && item.key.isNotBlank()) {
                 val updated = currentSettings.copy(apiTestKey = item.key)
-                invalidateServiceRefresh()
                 settingsRepo.save(updated)
                 _uiState.update { it.copy(settings = updated, snackbarMessage = msg) }
             } else {
@@ -929,14 +843,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteApiKey(key: String) {
         viewModelScope.launch {
-            val settings = _uiState.value.settings
-            val (ok, msg) = apiClient.deleteApiKey(settings, key)
-            if (_uiState.value.settings !== settings) return@launch
-            if (ok) {
-                invalidateServiceRefresh()
-                refreshServiceStatus(silent = true)
-            }
+            val (ok, msg) = apiClient.deleteApiKey(_uiState.value.settings, key)
             _uiState.update { it.copy(snackbarMessage = msg) }
+            if (ok) refreshServiceStatus(silent = true)
         }
     }
 
@@ -947,16 +856,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fromOverlay: Boolean = false
     ): TermuxActionHandoff {
         if (fromOverlay && !_uiState.value.environmentLoaded) return TermuxActionHandoff.WAITING
-        if (!restart && (action == TermuxAction.START_TAVERN || action == TermuxAction.START_SERVICE ||
-                action == TermuxAction.STOP_SERVICE)
-        ) {
+        if (!restart && (action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE)) {
             if (fromOverlay && _uiState.value.applyingTermuxPermission) return TermuxActionHandoff.WAITING
-            val tavernCommand = if (action == TermuxAction.START_TAVERN) settingsRepo.getTavernStartCommand() else null
-            if (tavernCommand?.isBlank() == true) {
-                showVisibleCommandResult(action, "请先填写酒馆启动指令。")
-                return TermuxActionHandoff.FINISHED
-            }
-            return dispatchVisibleStart(VisibleCommand(action, tavernCommand))
+            return dispatchVisibleStart(action)
         }
         val ctx = getApplication<Application>()
         val settings = _uiState.value.settings
@@ -1100,7 +1002,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         TermuxBridge.dispatchProxyStart(ctx, settings, id, restart = restarting)
                     } else null
                     val dispatched = startHandle?.dispatched
-                        ?: (TermuxBridge.runInTermux(ctx, action, settings, id) == TermuxDispatchResult.SentToTermux)
+                        ?: TermuxBridge.dispatchDeployment(ctx, settings, id)
                     if (!dispatched) {
                         if (deploy) {
                             settingsRepo.endDeployment(false)
@@ -1132,27 +1034,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return TermuxActionHandoff.COMMAND
         }
-        if (action == TermuxAction.UPDATE_AND_REBUILD || action == TermuxAction.INSTALL_ONLY) LogCollector.clear()
-        if (TermuxBridge.runInTermux(ctx, action, settings) == TermuxDispatchResult.SentToTermux) {
-            showMessage("已向 Termux 发送「${action.title}」。")
-        } else {
-            copyActionCommand(action)
+        val id = java.util.UUID.randomUUID().toString()
+        LogCollector.clear()
+        LogCollector.beginOperation(id)
+        _uiState.update {
+            it.copy(activeProxyAction = action, awaitingConfirmation = false, maintenanceMessage = "")
         }
-        return TermuxActionHandoff.FINISHED
+        updateOverlaySnapshot(_uiState.value.service)
+        val handle = TermuxBridge.dispatchMaintenance(ctx, action, settings, id)
+        if (!handle.dispatched) {
+            _uiState.update { it.copy(activeProxyAction = null) }
+            updateOverlaySnapshot(_uiState.value.service)
+            copyActionCommand(action)
+            return TermuxActionHandoff.FINISHED
+        }
+
+        maintenanceJob = viewModelScope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            try {
+                while (isActive) {
+                    val result = handle.result
+                    val outcome = if (result?.isCompleted == true) result.await() else null
+                    val exit = LogCollector.operationOutput(id)?.exitCode
+                        ?: (outcome as? TermuxCommandOutcome.Exited)?.exitCode
+                    val message = when {
+                        exit == 0 -> if (action == TermuxAction.UPDATE_AND_REBUILD) {
+                            "重新编译已完成，请启动反代并检查服务。"
+                        } else {
+                            "安装与编译已完成。"
+                        }
+                        exit != null -> maintenanceFailureMessage(exit)
+                            ?: startFailureMessage(TermuxCommandOutcome.Exited(exit), action.title, settings.port)
+                        else -> startFailureMessage(outcome, action.title, settings.port)
+                    }
+                    if (message != null) {
+                        _uiState.update { it.copy(maintenanceMessage = message) }
+                        break
+                    }
+                    if (!_uiState.value.awaitingConfirmation &&
+                        (outcome == TermuxCommandOutcome.Unconfirmed ||
+                            android.os.SystemClock.elapsedRealtime() - startedAt >= INSTALL_CONFIRM_AFTER_MS)
+                    ) {
+                        _uiState.update {
+                            it.copy(awaitingConfirmation = true,
+                                maintenanceMessage = "尚未确认执行结果。请打开 Termux 查看原会话。")
+                        }
+                    }
+                    delay(ACTION_DISPATCH_POLL_INTERVAL_MS)
+                }
+            } finally {
+                _uiState.update { it.copy(activeProxyAction = null, awaitingConfirmation = false) }
+                handle.cancelWait()
+                updateOverlaySnapshot(_uiState.value.service)
+                refreshServiceStatus(silent = true)
+            }
+        }
+        return TermuxActionHandoff.COMMAND
+    }
+
+    private fun maintenanceFailureMessage(exit: Int): String? = when (exit) {
+        TermuxBridge.MAINTAINED_DOWNLOAD_FAILED, TermuxBridge.MAINTAINED_VERIFY_FAILED ->
+            "维护版下载或核验失败，请检查网络后重试"
+        TermuxBridge.INSTALL_DIRECTORY_BLOCKED ->
+            "安装目录存在本地改动，请先检查 Termux 中的提示"
+        TermuxBridge.DEPENDENCY_BUILD_FAILED ->
+            "反代重新编译失败，请查看 Termux 中的报错"
+        TermuxBridge.DEPLOY_START_FAILED ->
+            "反代启动失败，请查看 Termux 中的报错。"
+        TermuxBridge.UPDATE_STOP_FAILED ->
+            "未能确认反代已停止，请查看 Termux 后再重试。"
+        else -> null
     }
 
     private fun proxyOperationCurrent(settings: ProxySettings, generation: Long): Boolean =
         settings === _uiState.value.settings && generation == termuxPermissionGeneration
 
-    private fun finishOperation(id: String, result: String, tavernOverlayPermissionRequired: Boolean = false) {
+    private fun finishOperation(id: String, result: String) {
         _uiState.update { state ->
             when (id) {
                 state.deploymentOperation?.id -> state.copy(deploymentOperation = TermuxOperation(id, result))
                 state.proxyOperation?.id -> state.copy(proxyOperation = TermuxOperation(id, result))
-                state.tavernOperation?.id -> state.copy(
-                    tavernOperation = TermuxOperation(id, result),
-                    tavernOverlayPermissionRequired = tavernOverlayPermissionRequired
-                )
                 else -> state
             }
         }
@@ -1173,7 +1134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayState.deployStartedAt = 0L
         } else {
             confirmedOnlineAt = null
-            if (previous.online) invalidateServiceRefresh()
+            detailsRefresh?.cancel()
+            detailsRefresh = null
         }
         _uiState.update {
             val confirmedStart = online && it.visibleProxyStartId != null &&
@@ -1207,7 +1169,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayState.deployStartedAt = 0L
             val result = when {
                 online -> "反代已启动。"
-                failed -> "部署未完成。请在 Termux 查看错误输出，再重新部署。"
+                failed -> exit?.let(::maintenanceFailureMessage)
+                    ?: "部署未完成。请在 Termux 查看错误输出，再重新部署。"
                 health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
                 else -> DEPLOY_UNCONFIRMED
             }
@@ -1215,13 +1178,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 awaitingConfirmation = false, deploymentOperation = null, deployMessage = if (online) "" else result) }
         } else {
             val elapsed = System.currentTimeMillis() - settingsRepo.deploymentTime
-            val unconfirmed = when {
-                manual || started -> elapsed > 30 * 60_000L
-                else -> elapsed > ACTION_DISPATCH_TIMEOUT_MS
-            }
+            val unconfirmed = elapsed > INSTALL_CONFIRM_AFTER_MS
             _uiState.update {
                 it.copy(awaitingConfirmation = unconfirmed,
-                    deployMessage = if (unconfirmed) DEPLOY_UNCONFIRMED else if (started) "正在等待 Termux 部署，请查看原会话的进度。" else it.deployMessage)
+                    deployMessage = if (unconfirmed) DEPLOY_UNCONFIRMED else it.deployMessage)
             }
         }
     }
@@ -1375,7 +1335,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun confirmDeployEnded() {
-        if (!_uiState.value.awaitingConfirmation) return
+        val state = _uiState.value
+        if (!state.awaitingConfirmation) return
+        if (state.activeProxyAction == TermuxAction.UPDATE_AND_REBUILD ||
+            state.activeProxyAction == TermuxAction.INSTALL_ONLY
+        ) {
+            _uiState.update { it.copy(maintenanceMessage = "") }
+            maintenanceJob?.cancel()
+            return
+        }
         deploymentSettings = null
         deploymentPermissionGeneration = null
         settingsRepo.endDeployment(false)
@@ -1400,7 +1368,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val output = LogCollector.operationOutput(id)
             val receipt = startHandle?.result
             val outcome = if (receipt?.isCompleted == true) receipt.await() else null
-            val failure = startFailureMessage(outcome, TermuxAction.START_SERVICE, settings.port)
+            val failure = startFailureMessage(outcome, TermuxAction.START_SERVICE.title, settings.port)
             val exit = output?.exitCode ?: (outcome as? TermuxCommandOutcome.Exited)?.exitCode
             if (failure != null || (exit != null && exit != 0)) {
                 val result = failure ?: if (exit == 78) "无法确认当前监听进程，请检查后重试。"
@@ -1502,7 +1470,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (success) {
             val hadAccountBefore = settingsRepo.hasImportedAccount || _uiState.value.service.accounts.isNotEmpty()
             markImportConfirmed()
-            cancelServiceDetails()
+            detailsRefresh?.cancel()
+            detailsRefresh = null
             refreshServiceStatus(silent = true)
             _uiState.update {
                 it.copy(
@@ -1536,77 +1505,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshQuotaDetection(showToast: Boolean = true) {
-        if (_uiState.value.quotaChecking) return
-        _uiState.update { it.copy(quotaChecking = true) }
         viewModelScope.launch {
-            val settings = _uiState.value.settings
+            val sequence = ++quotaDetectionSequence
             val generation = serviceGeneration
-            val attempt = settingsRepo.deploymentId
-            val previousModelRefresh = modelRefresh
-            val modelAlreadyLoading = previousModelRefresh?.isActive == true
+            _uiState.update { it.copy(quotaChecking = true) }
             try {
-                refreshServiceStatus(silent = true)?.await() ?: return@launch
-                if (settings !== _uiState.value.settings || blocksServicePolling()) return@launch
+                val refresh = refreshServiceStatus(silent = true) ?: return@launch
+                refresh.await()
+                if (generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
+                val details = detailsRefresh?.await()
+                if (!showToast || generation != serviceGeneration || sequence != quotaDetectionSequence) return@launch
                 val status = _uiState.value.service
                 val message = when {
                     status.health == ProxyHealthState.PORT_CONFLICT -> PROXY_PORT_CONFLICT
                     !status.online -> status.health.label
-                    !isCurrentRefresh(settings, generation, attempt) -> return@launch
+                    details == null -> "暂无法读取反代明细"
+                    details.lastError != null -> details.lastError
                     else -> {
-                        // An account write may have invalidated the detail request in the health refresh.
-                        val details = detailsRefresh?.takeUnless { it.isCancelled }
-                            ?: refreshServiceDetails(settings, generation, attempt)
-                        details.join()
-                        if (!isCurrentRefresh(settings, generation, attempt)) return@launch
-                        if (modelRefresh == null || (!modelAlreadyLoading && modelRefresh === previousModelRefresh)) {
-                            refreshModels(settings, generation, attempt, force = true)
-                        }
-                        val current = _uiState.value
-                        val service = current.service
-                        val todayCalls = service.accounts.sumOf { it.todayTotalRequests }
-                        val modelCount = if (current.modelListState == ModelListState.CURRENT) {
-                            "，可用模型 ${service.models.size} 个"
-                        } else ""
-                        when {
-                            service.lastError != null -> service.lastError
-                            details.isCancelled -> return@launch
-                            else -> "已同步管理台数据：${service.accounts.size} 个账号，今日调用 $todayCalls 次$modelCount"
-                        }
+                        val todayCalls = details.accounts.sumOf { it.todayTotalRequests }
+                        "已同步管理台数据：${details.accounts.size} 个账号，今日调用 $todayCalls 次，可用模型 ${details.models.size} 个"
                     }
                 }
-                if (showToast) showMessage(message)
+                showMessage(message)
             } finally {
-                _uiState.update { it.copy(quotaChecking = false) }
-            }
-        }
-    }
-
-    fun setUsageRecording(enabled: Boolean) {
-        val state = _uiState.value
-        val confirmed = state.service.usageRecordingEnabled
-        if (state.savingUsageRecording || !state.service.online ||
-            confirmed == null || confirmed == enabled || blocksServicePolling()
-        ) return
-
-        val generation = serviceGeneration
-        _uiState.update { it.copy(savingUsageRecording = true) }
-        viewModelScope.launch {
-            try {
-                val saved = apiClient.setUsageRecording(state.settings, enabled)
-                val current = _uiState.value
-                if (generation != serviceGeneration || current.settings !== state.settings || !current.service.online) {
-                    return@launch
+                if (sequence == quotaDetectionSequence) {
+                    _uiState.update { it.copy(quotaChecking = false) }
                 }
-                if (saved == null) {
-                    showMessage("记录设置未保存，请重试。")
-                } else {
-                    // A detail request started before the write may still carry the old switch value.
-                    cancelServiceDetails()
-                    _uiState.update { it.copy(service = it.service.copy(usageRecordingEnabled = saved)) }
-                    refreshServiceDetails(state.settings, generation, settingsRepo.deploymentId)
-                }
-            } finally {
-                _uiState.update { it.copy(savingUsageRecording = false) }
             }
         }
     }
@@ -1621,51 +1545,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleAccountEnabled(accountId: String, enabled: Boolean? = null) {
-        val state = _uiState.value
-        if (!state.service.online || blocksServicePolling() || state.bulkAccountTarget != null ||
-            accountId in state.pendingAccountChanges || state.busyAccountId == accountId
-        ) return
-        val account = state.service.accounts.firstOrNull { it.id == accountId } ?: return
-        val target = enabled ?: !account.enabled
-        if (target == account.enabled) return
-        val generation = serviceGeneration
-        val attempt = settingsRepo.deploymentId
         viewModelScope.launch {
-            val (_, message) = requestAccountEnabled(state.settings, generation, attempt, accountId, target)
-                ?: return@launch
-            showMessage(message)
-            refreshServiceDetails(state.settings, generation, attempt)
+            _uiState.update { it.copy(busyAccountId = accountId) }
+            val (ok, msg) = apiClient.toggleAccount(_uiState.value.settings, accountId, enabled)
+            _uiState.update { it.copy(busyAccountId = null, snackbarMessage = msg) }
+            if (ok) refreshServiceStatus(silent = true)
         }
     }
 
+    /**
+     * 批量启用 / 停用：逐个串行调用单账号开关接口，不并发；单个失败不中断，全部跑完后再汇总一次。
+     * 只处理当前状态与目标不一致的账号，避免对已就绪账号重复下发。
+     */
     fun setAllAccountsEnabled(enabled: Boolean) {
-        val state = _uiState.value
-        if (!state.service.online || blocksServicePolling() || state.bulkAccountTarget != null ||
-            state.pendingAccountChanges.isNotEmpty() || state.busyAccountId != null
-        ) return
-        val targets = state.service.accounts.filter { it.enabled != enabled }
-        if (targets.isEmpty()) return
-        val generation = serviceGeneration
-        val attempt = settingsRepo.deploymentId
-        _uiState.update { it.copy(bulkAccountTarget = enabled) }
+        if (_uiState.value.bulkToggling) return
         viewModelScope.launch {
+            val targets = _uiState.value.service.accounts.filter { it.enabled != enabled }
+            if (targets.isEmpty()) return@launch
+            _uiState.update { it.copy(bulkToggling = true) }
             var success = 0
             var failed = 0
-            for (account in targets) {
-                val (confirmed, message) = requestAccountEnabled(
-                    state.settings, generation, attempt, account.id, enabled
-                ) ?: run {
-                    if (generation == serviceGeneration && state.settings === _uiState.value.settings) {
-                        _uiState.update { it.copy(bulkAccountTarget = null) }
-                    }
-                    return@launch
-                }
-                if (confirmed == enabled) {
+            targets.forEach { acc ->
+                val (ok, msg) = apiClient.toggleAccount(_uiState.value.settings, acc.id, enabled)
+                if (ok) {
                     success++
                 } else {
                     failed++
                     LogCollector.append(
-                        "批量${if (enabled) "启用" else "停用"}账号失败：${account.email ?: account.name} · $message"
+                        "批量${if (enabled) "启用" else "停用"}账号失败：${acc.email ?: acc.name} · $msg"
                     )
                 }
             }
@@ -1675,47 +1582,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 success == 0 -> "全部失败：$failed 个账号未能切换，失败原因见日志"
                 else -> "部分失败：成功 $success 个，失败 $failed 个，失败原因见日志"
             }
-            _uiState.update { it.copy(bulkAccountTarget = null, snackbarMessage = message) }
-            refreshServiceDetails(state.settings, generation, attempt)
-        }
-    }
-
-    private suspend fun requestAccountEnabled(
-        settings: ProxySettings,
-        generation: Long,
-        attempt: String,
-        accountId: String,
-        enabled: Boolean
-    ): Pair<Boolean?, String>? {
-        if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return null
-        _uiState.update { it.copy(pendingAccountChanges = it.pendingAccountChanges + (accountId to enabled)) }
-        try {
-            val result = apiClient.toggleAccount(settings, accountId, enabled)
-            if (!isCurrentRefresh(settings, generation, attempt) || !_uiState.value.service.online) return null
-            // A detail request started before this reply may still hold the old account value.
-            cancelServiceDetails()
-            val confirmed = result.first
-            _uiState.update { state ->
-                val accounts = if (confirmed == null) {
-                    state.service.accounts
-                } else {
-                    state.service.accounts.map {
-                        if (it.id == accountId) it.copy(enabled = confirmed) else it
-                    }
-                }
-                state.copy(
-                    pendingAccountChanges = state.pendingAccountChanges - accountId,
-                    service = state.service.copy(accounts = accounts)
-                )
-            }
-            if (confirmed != null) updateOverlaySnapshot(_uiState.value.service)
-            return result
-        } finally {
-            if (generation == serviceGeneration && settings === _uiState.value.settings &&
-                accountId in _uiState.value.pendingAccountChanges
-            ) {
-                _uiState.update { it.copy(pendingAccountChanges = it.pendingAccountChanges - accountId) }
-            }
+            _uiState.update { it.copy(bulkToggling = false, snackbarMessage = message) }
+            refreshServiceStatus(silent = true)
         }
     }
 
@@ -2018,55 +1886,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    fun saveTavernCommand(rawCommand: String): Boolean {
-        if (rawCommand.isBlank()) return false
-        if (!settingsRepo.saveTavernStartCommand(rawCommand)) return false
-        _uiState.update { it.copy(tavernStartCommand = rawCommand) }
-        return true
-    }
-
-    fun clearTavernCommand() {
-        settingsRepo.clearTavernStartCommand()
-        _uiState.update { it.copy(tavernStartCommand = "") }
-    }
-
-    private fun showVisibleCommandResult(
-        action: TermuxAction,
-        message: String,
-        tavernOverlayPermissionRequired: Boolean = false
-    ) {
+    private fun showVisibleCommandResult(message: String) {
         val operation = TermuxOperation(java.util.UUID.randomUUID().toString(), message)
-        _uiState.update {
-            if (action == TermuxAction.START_TAVERN) it.copy(
-                tavernOperation = operation,
-                tavernOverlayPermissionRequired = tavernOverlayPermissionRequired
-            ) else it.copy(proxyOperation = operation)
-        }
+        _uiState.update { it.copy(proxyOperation = operation) }
     }
 
-    private fun dispatchVisibleStart(request: VisibleCommand): TermuxActionHandoff {
-        val action = request.action
-        val tavern = action == TermuxAction.START_TAVERN
+    private fun dispatchVisibleStart(action: TermuxAction): TermuxActionHandoff {
         val stopping = action == TermuxAction.STOP_SERVICE
         val state = _uiState.value
-        if ((tavern && state.tavernStartPending) ||
-            (!tavern && (state.activeProxyAction != null || state.visibleProxyStartId != null))
-        ) return TermuxActionHandoff.FINISHED
+        if (state.activeProxyAction != null || state.visibleProxyStartId != null) return TermuxActionHandoff.FINISHED
         if (dependencyJob?.isActive == true || state.dependencySetup != null || state.deploying ||
             settingsRepo.deploymentId.isNotEmpty() || state.applyingTermuxPermission
         ) {
-            showVisibleCommandResult(action, "Termux 正在执行其他操作，请在操作结束后重试。")
+            showVisibleCommandResult("Termux 正在执行其他操作，请在操作结束后重试。")
             return TermuxActionHandoff.FINISHED
         }
 
         val env = refreshEnvironment()
         if (!env.termuxInstalled) {
-            showVisibleCommandResult(action, "请先安装 Termux。")
+            showVisibleCommandResult("请先安装 Termux。")
             return TermuxActionHandoff.NEEDS_INSTALL
         }
         if (!env.termuxRunCommandGranted) {
-            if (pendingStart == null) pendingStart = request
-            showVisibleCommandResult(action, START_PERMISSION_REQUIRED)
+            if (pendingStart == null) pendingStart = action
+            showVisibleCommandResult(START_PERMISSION_REQUIRED)
             return TermuxActionHandoff.NEEDS_PERMISSION
         }
         pendingStart = null
@@ -2075,21 +1918,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (action == TermuxAction.START_SERVICE && state.service.health == ProxyHealthState.ONLINE &&
             onlineAge != null && onlineAge in 0..START_HEALTH_MAX_AGE_MS
         ) {
-            showVisibleCommandResult(action, PROXY_ALREADY_ONLINE)
+            showVisibleCommandResult(PROXY_ALREADY_ONLINE)
             return TermuxActionHandoff.FINISHED
         }
 
         val ctx = getApplication<Application>()
         if (_uiState.value.termuxExternalCall == TermuxExternalCallState.DISABLED) {
-            showVisibleCommandResult(action, EXTERNAL_APPS_DISABLED)
+            showVisibleCommandResult(EXTERNAL_APPS_DISABLED)
             return TermuxActionHandoff.FINISHED
         }
         if (TermuxBridge.termuxOverlayAllowed(ctx) == false) {
-            showVisibleCommandResult(
-                action,
-                if (tavern) TAVERN_OVERLAY_REQUIRED else TERMUX_OVERLAY_REQUIRED,
-                tavernOverlayPermissionRequired = tavern
-            )
+            showVisibleCommandResult(TERMUX_OVERLAY_REQUIRED)
             return TermuxActionHandoff.FINISHED
         }
         if (lastStartClicks[action]?.let { now - it < START_CLICK_INTERVAL_MS } == true) {
@@ -2099,31 +1938,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val id = java.util.UUID.randomUUID().toString()
         val settings = state.settings
-        val previous = if (tavern) state.tavernOperation else state.proxyOperation
-        previous?.let { startResultJobs.remove(it.id)?.cancel() }
+        state.proxyOperation?.let { startResultJobs.remove(it.id)?.cancel() }
         val operation = TermuxOperation(id)
         _uiState.update {
-            if (tavern) it.copy(
-                tavernOperation = operation,
-                tavernOverlayPermissionRequired = false,
-                tavernStartPending = true
-            ) else it.copy(
+            it.copy(
                 proxyOperation = operation,
                 activeProxyAction = if (stopping) action else null,
                 visibleProxyStartId = if (stopping) null else id
             )
         }
-        if (!tavern) invalidateServiceRefresh()
+        invalidateServiceRefresh()
         updateOverlaySnapshot(_uiState.value.service)
 
-        // Proxy actions keep the launcher handoff. Tavern opens its own session through RUN_COMMAND.
-        if (!tavern && !TermuxBridge.openTermux(ctx)) {
+        // Reuse the launcher task when it exists. The RUN_COMMAND itself creates only the requested session.
+        if (!TermuxBridge.openTermux(ctx)) {
             finishOperation(id, TERMUX_FOREGROUND_FAILED)
             finishVisibleCommand(action, id)
             return TermuxActionHandoff.FINISHED
         }
         val handle = when (action) {
-            TermuxAction.START_TAVERN -> TermuxBridge.dispatchTavernStart(ctx, requireNotNull(request.tavernCommand), id)
             TermuxAction.START_SERVICE -> TermuxBridge.dispatchProxyStart(ctx, settings, id, keepFailureWindow = true)
             TermuxAction.STOP_SERVICE -> TermuxBridge.dispatchProxyStop(ctx, settings, id)
             else -> error("不支持的 Termux 前台操作")
@@ -2146,10 +1979,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun finishVisibleCommand(action: TermuxAction, id: String) {
         val state = _uiState.value
         when (action) {
-            TermuxAction.START_TAVERN -> {
-                if (state.tavernOperation?.id != id || !state.tavernStartPending) return
-                _uiState.update { it.copy(tavernStartPending = false) }
-            }
             TermuxAction.START_SERVICE -> {
                 if (state.visibleProxyStartId != id) return
                 _uiState.update { it.copy(visibleProxyStartId = null) }
@@ -2162,7 +1991,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         updateOverlaySnapshot(_uiState.value.service)
-        if (action != TermuxAction.START_TAVERN) refreshServiceStatus(silent = true)
+        refreshServiceStatus(silent = true)
     }
 
     private fun recordVisibleCommand(
@@ -2173,10 +2002,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val stopping = action == TermuxAction.STOP_SERVICE
         val proxyStart = action == TermuxAction.START_SERVICE
-        val tavern = action == TermuxAction.START_TAVERN
-        val port = if (tavern) null else settings.port.coerceIn(1024, 65535)
-        val unconfirmed = if (tavern) "暂未确认酒馆启动结果。请查看 Termux 酒馆会话。"
-            else "暂无法确认${action.title}结果。请检查 Termux 的上层显示权限和对应会话。"
+        val port = settings.port.coerceIn(1024, 65535)
+        val unconfirmed = "暂无法确认${action.title}结果。请检查 Termux 的上层显示权限和对应会话。"
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val result = requireNotNull(handle.result)
@@ -2186,11 +2013,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     finishVisibleCommand(action, id)
                 }
                 val outcome = early ?: result.await()
-                val overlayPermissionDenied = tavern &&
-                    (outcome as? TermuxCommandOutcome.TermuxError)?.overlayPermissionDenied == true
-                val failure = startFailureMessage(outcome, action, port)
+                val failure = startFailureMessage(outcome, action.title, port)
                 val message = when {
-                    overlayPermissionDenied -> TAVERN_OVERLAY_REQUIRED
                     failure != null -> failure
                     outcome == TermuxCommandOutcome.Unconfirmed ->
                         if (proxyStart && _uiState.value.service.online) "反代已启动。" else unconfirmed
@@ -2211,7 +2035,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                finishOperation(id, message, tavernOverlayPermissionRequired = overlayPermissionDenied)
+                finishOperation(id, message)
             } finally {
                 handle.cancelWait()
                 finishVisibleCommand(action, id)
@@ -2222,29 +2046,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         job.start()
     }
 
-    private fun startFailureMessage(
-        outcome: TermuxCommandOutcome?,
-        action: TermuxAction,
-        proxyPort: Int?
-    ): String? = when (outcome) {
+    private fun startFailureMessage(outcome: TermuxCommandOutcome?, action: String, proxyPort: Int): String? = when (outcome) {
         TermuxCommandOutcome.ExternalAppsDisabled -> EXTERNAL_APPS_DISABLED
         is TermuxCommandOutcome.TermuxError ->
-            if (action == TermuxAction.START_TAVERN) {
-                "Termux 未能执行酒馆启动请求（错误 ${outcome.err}）。请查看 Termux 酒馆会话。"
-            } else {
-                "Termux 拒绝执行请求（错误 ${outcome.err}）。请检查 Termux 的上层显示权限和对应会话。"
-            }
+            "Termux 拒绝执行请求（错误 ${outcome.err}）。请检查 Termux 的上层显示权限和对应会话。"
         is TermuxCommandOutcome.Exited -> when {
             outcome.exitCode == 0 -> null
-            proxyPort != null && outcome.exitCode == 98 -> portOccupiedMessage(proxyPort)
-            proxyPort != null && outcome.exitCode == 66 -> "找不到反代安装目录。请检查『安装目录』设置。"
-            proxyPort != null && outcome.exitCode == 78 -> "无法确认当前监听进程，请检查后重试。"
-            proxyPort != null && outcome.exitCode == 79 -> "已请求停止反代，仍无法确认服务已退出。请查看 Termux 停服会话。"
-            outcome.exitCode == 126 && action == TermuxAction.START_TAVERN ->
-                "启动酒馆失败（退出码 126）。请查看 Termux 酒馆会话中的报错。"
+            outcome.exitCode == 98 -> portOccupiedMessage(proxyPort)
+            outcome.exitCode == 66 -> "找不到反代安装目录。请检查『安装目录』设置。"
+            outcome.exitCode == 78 -> "无法确认当前监听进程，请检查后重试。"
+            outcome.exitCode == 79 -> "已请求停止反代，仍无法确认服务已退出。请查看 Termux 停服会话。"
             outcome.exitCode == 126 ->
-                "${action.title} 失败（退出码 126）。请检查 Termux 的上层显示权限和对应会话。"
-            else -> "${action.title} 失败（退出码 ${outcome.exitCode}）。请在 Termux 查看对应会话后重试。"
+                "$action 失败（退出码 126）。请检查 Termux 的上层显示权限和对应会话。"
+            else -> "$action 失败（退出码 ${outcome.exitCode}）。请在 Termux 查看对应会话后重试。"
         }
         else -> null
     }
@@ -2359,11 +2173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (status.online) {
                 appendLine("签名引擎：ready=${status.signerReady} running=${status.signerRunning}")
                 appendLine("账号数：${status.accounts.size}")
-                val current = _uiState.value
-                val modelCount = if (current.settings === settings && current.service.online &&
-                    current.service.modelsLoaded
-                ) current.service.models.size.toString() else "未确认"
-                appendLine("模型数：$modelCount")
+                appendLine("模型数：${status.models.size}")
                 if (status.accounts.isEmpty()) appendLine("提示：还没有导入任何账号")
             } else {
                 appendLine("Termux 已安装：${env.termuxInstalled}")

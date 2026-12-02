@@ -36,7 +36,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -56,7 +55,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,7 +65,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.aistudio.proxyhelper.data.ProxyHealthState
@@ -76,15 +73,11 @@ import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.RuntimeInstall
 import com.aistudio.proxyhelper.data.RuntimePlayback
 import com.aistudio.proxyhelper.data.RuntimeReport
-import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.network.NetworkVerdict
 import com.aistudio.proxyhelper.termux.TermuxBridge
 import com.aistudio.proxyhelper.termux.TermuxDependencyCommand
-
-internal const val TERMUX_OVERLAY_SETTINGS_ACTION = "打开 Termux 权限设置"
-internal const val TERMUX_OVERLAY_SETTINGS_HINT = "如果打开应用列表，请选择 Termux。"
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -95,7 +88,6 @@ fun SetupScreen(
     onRequestTermuxPermission: () -> Unit,
     onConfigureTermux: () -> Unit,
     onOpenTermux: () -> Unit,
-    onOpenTermuxOverlaySettings: () -> Unit,
     onEndDeploy: () -> Unit,
     onDependencyCommand: (TermuxDependencyCommand) -> Unit,
     onContinueDependencySetup: () -> Unit,
@@ -110,8 +102,6 @@ fun SetupScreen(
     onGoToClients: () -> Unit,
     onOpenGuide: () -> Unit,
     onAiAssist: () -> Unit,
-    onSaveTavernCommand: (String) -> Boolean,
-    onClearTavernCommand: () -> Unit,
     onToggleOverlay: () -> Unit,
     onOpenSecurityKeys: () -> Unit,
     onDeleteApiKey: (String) -> Unit
@@ -120,8 +110,7 @@ fun SetupScreen(
     val env = uiState.environment
     fun triggerAction(action: TermuxAction) {
         when {
-            action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE ||
-                action == TermuxAction.START_TAVERN -> onExecuteAction(action)
+            action == TermuxAction.START_SERVICE || action == TermuxAction.STOP_SERVICE -> onExecuteAction(action)
             !env.termuxInstalled -> onOpenTermux()
             !env.termuxRunCommandGranted -> onRequestTermuxPermission()
             else -> onExecuteAction(action)
@@ -148,10 +137,7 @@ fun SetupScreen(
 
         RestartProxyCard(
             uiState = uiState,
-            onSaveTavernCommand = onSaveTavernCommand,
-            onClearTavernCommand = onClearTavernCommand,
             onOpenTermux = onOpenTermux,
-            onOpenTermuxOverlaySettings = onOpenTermuxOverlaySettings,
             onProxyAction = ::triggerAction,
             onCopyProxyStart = { onCopyActionCommand(TermuxAction.START_SERVICE) },
         )
@@ -160,7 +146,7 @@ fun SetupScreen(
             action = uiState.runtimeAction,
             queryFailed = uiState.runtimeQueryFailed,
             feedback = uiState.runtimeFeedback,
-            feedbackAction = uiState.runtimeFeedbackAction,
+            failedAction = uiState.runtimeFailedAction,
             onAction = onRuntimeAction,
             onOpenBatterySettings = { EnvironmentChecker.openTermuxAppDetails(context) }
         )
@@ -317,6 +303,8 @@ private fun PrimaryActionCard(
     val service = uiState.service
     val deployed = uiState.deploySucceeded
     val dependencySetup = uiState.dependencySetup
+    val rebuilding = uiState.activeProxyAction == TermuxAction.UPDATE_AND_REBUILD
+    val maintaining = rebuilding || uiState.activeProxyAction == TermuxAction.INSTALL_ONLY
     val context = LocalContext.current
 
     ElevatedCard(
@@ -417,10 +405,19 @@ private fun PrimaryActionCard(
                 )
                 OutlinedButton(
                     onClick = onUpdate,
+                    enabled = uiState.activeProxyAction == null && uiState.visibleProxyStartId == null &&
+                        !uiState.checkingTermux && !uiState.applyingTermuxPermission,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("更新并重新编译修复")
+                    Text(if (rebuilding) "正在更新并重新编译…" else "更新并重新编译修复")
+                }
+            }
+            if (uiState.maintenanceMessage.isNotBlank()) Text(uiState.maintenanceMessage)
+            if (maintaining) {
+                OutlinedButton(onClick = { TermuxBridge.openTermux(context) }) { Text("打开 Termux") }
+                if (uiState.awaitingConfirmation) {
+                    TextButton(onClick = onEndDeploy) { Text("已确认原请求结束，可以重试") }
                 }
             }
             TermuxPermissionFeedback(
@@ -756,69 +753,16 @@ private fun AdvancedSettingsCard(
 @Composable
 private fun RestartProxyCard(
     uiState: MainUiState,
-    onSaveTavernCommand: (String) -> Boolean,
-    onClearTavernCommand: () -> Unit,
     onOpenTermux: () -> Unit,
-    onOpenTermuxOverlaySettings: () -> Unit,
     onProxyAction: (TermuxAction) -> Unit,
     onCopyProxyStart: () -> Unit
 ) {
-    val savedCommand = uiState.tavernStartCommand
-    var isEditing by rememberSaveable { mutableStateOf(false) }
-    var draftCommand by rememberSaveable(savedCommand) { mutableStateOf(savedCommand) }
-    var showClearConfirm by remember { mutableStateOf(false) }
-    var showStopConfirm by remember { mutableStateOf(false) }
-    var showTooLongError by remember { mutableStateOf(false) }
-    val showInputArea = savedCommand.isEmpty() || isEditing
     val isConfirmedOffline = uiState.deploySucceeded && uiState.activeProxyAction == null &&
         uiState.visibleProxyStartId == null && uiState.service.health == ProxyHealthState.CONFIRMED_OFFLINE
     val cardColors = if (isConfirmedOffline) {
         CardDefaults.elevatedCardColors(containerColor = Color(0xFFFFF1F2))
     } else {
         CardDefaults.elevatedCardColors()
-    }
-
-    if (showClearConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearConfirm = false },
-            title = { Text("清除已保存的酒馆启动指令？") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showClearConfirm = false
-                        isEditing = false
-                        showTooLongError = false
-                        onClearTavernCommand()
-                    }
-                ) {
-                    Text("清除指令")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
-                }
-            }
-        )
-    }
-
-    if (showStopConfirm) {
-        AlertDialog(
-            onDismissRequest = { showStopConfirm = false },
-            title = { Text("停止反代") },
-            text = { Text("请稍等 Termux 完成停服。如果窗口显示「按回车关闭此窗口」，再按回车。") },
-            confirmButton = {
-                Button(onClick = {
-                    if (showStopConfirm) {
-                        showStopConfirm = false
-                        onProxyAction(TermuxAction.STOP_SERVICE)
-                    }
-                }) { Text("继续停服") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showStopConfirm = false }) { Text("取消") }
-            }
-        )
     }
 
     ElevatedCard(
@@ -831,7 +775,7 @@ private fun RestartProxyCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "酒馆与反代",
+                text = "反代启停",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = if (isConfirmedOffline) Color(0xFFB91C1C) else MaterialTheme.colorScheme.onSurface
@@ -846,111 +790,6 @@ private fun RestartProxyCard(
                 )
             }
 
-            if (showInputArea) {
-                OutlinedTextField(
-                    value = draftCommand,
-                    onValueChange = { next ->
-                        draftCommand = next
-                        showTooLongError =
-                            next.toByteArray(Charsets.UTF_8).size > SettingsRepository.TAVERN_COMMAND_MAX_BYTES
-                    },
-                    placeholder = { Text("在这里输入你的酒馆启动指令") },
-                    supportingText = {
-                        Text(
-                            text = if (showTooLongError) {
-                                "指令过长，请缩短后再保存。"
-                            } else {
-                                "请填写已在 Termux 验证的酒馆启动指令。请勿填写密码或密钥。"
-                            },
-                            color = if (showTooLongError) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    },
-                    isError = showTooLongError,
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            val tooLong = draftCommand.toByteArray(Charsets.UTF_8).size >
-                                SettingsRepository.TAVERN_COMMAND_MAX_BYTES
-                            if (tooLong) {
-                                showTooLongError = true
-                            } else if (onSaveTavernCommand(draftCommand)) {
-                                showTooLongError = false
-                                isEditing = false
-                            }
-                        },
-                        enabled = draftCommand.isNotBlank(),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("保存指令")
-                    }
-                    if (savedCommand.isNotEmpty() && isEditing) {
-                        OutlinedButton(
-                            onClick = {
-                                draftCommand = savedCommand
-                                showTooLongError = false
-                                isEditing = false
-                            },
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("取消修改")
-                        }
-                    }
-                }
-            } else {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = savedCommand,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-                Text(
-                    text = "请填写已在 Termux 验证的酒馆启动指令。请勿填写密码或密钥。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            draftCommand = savedCommand
-                            showTooLongError = false
-                            isEditing = true
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("修改指令")
-                    }
-                    OutlinedButton(
-                        onClick = { showClearConfirm = true },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("清除指令")
-                    }
-                }
-            }
-
             val health = uiState.service.health
             OutlinedButton(
                 onClick = onOpenTermux,
@@ -958,25 +797,6 @@ private fun RestartProxyCard(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("打开 Termux")
-            }
-            Button(
-                onClick = { onProxyAction(TermuxAction.START_TAVERN) },
-                enabled = !isEditing && !uiState.tavernStartPending && !uiState.deploying &&
-                    uiState.dependencySetup == null && !uiState.applyingTermuxPermission,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(if (uiState.tavernStartPending) "启动中…" else "启动酒馆")
-            }
-            uiState.tavernOperation?.result?.takeIf { it.isNotBlank() }?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall)
-            }
-
-            if (uiState.tavernOverlayPermissionRequired) {
-                Text(TERMUX_OVERLAY_SETTINGS_HINT, style = MaterialTheme.typography.bodySmall)
-                OutlinedButton(onClick = onOpenTermuxOverlaySettings, modifier = Modifier.fillMaxWidth()) {
-                    Text(TERMUX_OVERLAY_SETTINGS_ACTION)
-                }
             }
 
             val action = if (health == ProxyHealthState.ONLINE) TermuxAction.STOP_SERVICE else TermuxAction.START_SERVICE
@@ -986,10 +806,7 @@ private fun RestartProxyCard(
                 else -> action.title
             }
             Button(
-                onClick = {
-                    if (action == TermuxAction.STOP_SERVICE) showStopConfirm = true
-                    else onProxyAction(action)
-                },
+                onClick = { onProxyAction(action) },
                 enabled = !uiState.deploying && uiState.activeProxyAction == null &&
                     uiState.visibleProxyStartId == null && uiState.dependencySetup == null &&
                     !uiState.applyingTermuxPermission,
@@ -1138,43 +955,22 @@ private fun ServiceStatusCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    FilledTonalButton(
-                        onClick = { onCopyText("通用地址", settings.localBaseUrl) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                    ) {
-                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("复制通用地址", textAlign = TextAlign.Center)
-                    }
-                    Text(
-                        text = "通用地址。填入酒馆 Google AI Studio 的反代地址。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    OutlinedButton(
-                        onClick = { onCopyText("Gemini 地址", "${settings.localBaseUrl}/v1beta") },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                    ) {
-                        Text("复制 /v1beta", textAlign = TextAlign.Center)
-                    }
-                    Text(
-                        text = "Gemini API 地址。客户端要求填写完整的 /v1beta 前缀时使用。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+            val baseUrl = settings.localBaseUrl
+            val geminiUrl = "$baseUrl/v1beta"
+            AddressCopyRow(
+                label = "通用代理地址",
+                url = baseUrl,
+                usage = "客户端会自动补接口版本时，填写这个地址。",
+                copyLabel = "复制通用地址",
+                onCopy = { onCopyText("通用地址", baseUrl) }
+            )
+            AddressCopyRow(
+                label = "Gemini API 地址",
+                url = geminiUrl,
+                usage = "客户端要求填写带 /v1beta 的 Gemini 接口前缀时使用。",
+                copyLabel = "复制 /v1beta",
+                onCopy = { onCopyText("Gemini 地址", geminiUrl) }
+            )
 
             if (service.online) {
                 FilledTonalButton(
@@ -1289,7 +1085,7 @@ private fun RuntimeRecommendationsCard(
     action: RuntimeAction?,
     queryFailed: Boolean,
     feedback: String?,
-    feedbackAction: RuntimeAction?,
+    failedAction: RuntimeAction?,
     onAction: (RuntimeAction) -> Unit,
     onOpenBatterySettings: () -> Unit
 ) {
@@ -1326,106 +1122,67 @@ private fun RuntimeRecommendationsCard(
                 style = typography.bodyMedium
             )
             report?.wakeInstalled?.let { installed ->
+                val removeWake = installed || failedAction == RuntimeAction.UNINSTALL_WAKE
                 OutlinedButton(onClick = {
-                    onAction(if (installed) RuntimeAction.UNINSTALL_WAKE else RuntimeAction.INSTALL_WAKE)
+                    onAction(if (removeWake) RuntimeAction.UNINSTALL_WAKE else RuntimeAction.INSTALL_WAKE)
                 }, enabled = canOperate) {
-                    Text(if (installed) "卸载唤醒锁" else "安装唤醒锁")
+                    Text(if (removeWake) "卸载唤醒锁" else "安装唤醒锁")
                 }
             }
-            val wakeFeedback = feedbackAction == RuntimeAction.INSTALL_WAKE || feedbackAction == RuntimeAction.UNINSTALL_WAKE
-            if (wakeFeedback && feedback != null) Text(feedback, style = typography.bodyMedium)
-
-            val stage = report?.install
-            if (stage != RuntimeInstall.OTHER) {
-                HorizontalDivider()
+            HorizontalDivider()
+            val install = report?.install
+            val stateText = when {
+                action == RuntimeAction.UNINSTALL -> "正在卸载"
+                action == RuntimeAction.INSTALL || install == RuntimeInstall.RUNNING -> "正在安装"
+                report == null && !queryFailed -> "正在检测…"
+                report?.playback == RuntimePlayback.ON -> "正在播放"
+                report?.playback == RuntimePlayback.UNKNOWN -> "暂无法确认播放状态"
+                install == RuntimeInstall.ABSENT || install == RuntimeInstall.FAILED -> "未安装"
+                report?.playback == RuntimePlayback.OFF -> "未播放"
+                else -> "暂无法确认播放状态"
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text("静音保活", style = typography.titleMedium)
-                Text("可选功能，按需启用。", style = typography.bodyMedium)
-                val installing = action == RuntimeAction.INSTALL_MPV || stage == RuntimeInstall.INSTALLING_MPV
-                if (installing) {
-                    Text(
-                        "Termux 正在安装 mpv，可能需要几分钟。请保持 VPN 连接和 Termux 运行，可先使用其他 App，安装完成后返回这里继续。",
-                        style = typography.bodyMedium
-                    )
-                } else {
-                    when (stage) {
-                        RuntimeInstall.NEEDS_MPV, RuntimeInstall.MPV_FAILED -> {
-                            if (report?.mpvAvailable == false) {
-                                Text("请先连接 VPN，再点击「安装 mpv」。", style = typography.bodyMedium)
-                            }
-                            OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL_MPV) }, enabled = canOperate) {
-                                Text(if (stage == RuntimeInstall.MPV_FAILED) "重试安装 mpv" else "安装 mpv")
-                            }
-                        }
-                        RuntimeInstall.NEEDS_SCRIPT -> {
-                            Text("mpv 已安装。点击「合一保活脚本」继续。", style = typography.bodyMedium)
-                            OutlinedButton(onClick = { onAction(RuntimeAction.PREPARE) }, enabled = canOperate) {
-                                Text("合一保活脚本")
-                            }
-                        }
-                        RuntimeInstall.NEEDS_AUTOSTART -> {
-                            OutlinedButton(onClick = { onAction(RuntimeAction.AUTOSTART) }, enabled = canOperate) {
-                                Text("自启动")
-                            }
-                        }
-                        RuntimeInstall.INSTALLED -> {
-                            val playbackText = when {
-                                report?.playback == RuntimePlayback.ON && report.silentEnabled == true ->
-                                    "静音保活已开启 · 正在播放"
-                                report?.playback == RuntimePlayback.OFF && report.silentEnabled == false -> "已关闭"
-                                else -> "暂无法确认播放状态"
-                            }
-                            Text(playbackText, style = typography.bodyMedium)
-                            if (report?.wakeRefreshOk == false) {
-                                Text("唤醒锁刷新失败。请在 Termux 通知中检查唤醒锁。", style = typography.bodyMedium)
-                            }
-                            val toggle = if (report?.silentEnabled == true) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON
-                            OutlinedButton(
-                                onClick = { onAction(toggle) },
-                                enabled = canOperate && report?.allows(toggle) == true
-                            ) {
-                                Text(if (toggle == RuntimeAction.SILENT_OFF) "关闭" else "开启")
-                            }
-                            OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
-                                Text("卸载")
-                            }
-                        }
-                        RuntimeInstall.REMOVE_PENDING -> {
-                            OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
-                                Text("卸载")
-                            }
-                        }
-                        RuntimeInstall.EXTERNAL -> {
-                            Text("已检测到现有 mpv 保活", style = typography.bodyMedium)
-                            Text(
-                                if (report?.playback == RuntimePlayback.ON) "正在播放" else "暂无法确认播放状态",
-                                style = typography.bodyMedium
-                            )
-                        }
-                        RuntimeInstall.UNKNOWN, null -> {
-                            Text(
-                                if (stage == null && !queryFailed && action == null) "正在检测…"
-                                else "暂无法确认静音保活状态",
-                                style = typography.bodyMedium
-                            )
-                        }
-                        RuntimeInstall.INSTALLING_MPV, RuntimeInstall.OTHER -> Unit
+                Text(stateText, style = typography.bodyMedium)
+            }
+            when (install) {
+                RuntimeInstall.INSTALLED, RuntimeInstall.REMOVE_PENDING -> {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.UNINSTALL) }, enabled = canOperate) {
+                        Text("卸载静音保活")
                     }
                 }
-                val message = when {
-                    !wakeFeedback && feedback != null && !installing -> feedback
-                    stage == RuntimeInstall.MPV_FAILED -> MPV_INSTALL_FAILED
-                    stage == RuntimeInstall.REMOVE_PENDING -> SILENT_UNINSTALL_FAILED
-                    queryFailed && canOperate -> "请检查 Termux 外部调用授权后再试。"
-                    else -> null
+                RuntimeInstall.ABSENT, RuntimeInstall.FAILED -> {
+                    OutlinedButton(onClick = { onAction(RuntimeAction.INSTALL) }, enabled = canOperate) {
+                        Text(if (failedAction == RuntimeAction.INSTALL || install == RuntimeInstall.FAILED) "重试安装" else "安装静音保活")
+                    }
                 }
-                if (message != null) Text(message, style = typography.bodyMedium)
-                if (queryFailed || stage == RuntimeInstall.UNKNOWN || installing ||
-                    (stage == RuntimeInstall.INSTALLED && report?.playback == RuntimePlayback.UNKNOWN)
+                else -> Unit
+            }
+            if (install == RuntimeInstall.INSTALLED && report?.silentEnabled != null) {
+                val enabled = report.silentEnabled
+                Text(if (enabled) "自动播放已开启" else "自动播放已关闭", style = typography.bodyMedium)
+                val stop = enabled || (failedAction == RuntimeAction.SILENT_OFF && report.playback != RuntimePlayback.OFF)
+                OutlinedButton(
+                    onClick = { onAction(if (stop) RuntimeAction.SILENT_OFF else RuntimeAction.SILENT_ON) },
+                    enabled = canOperate
                 ) {
-                    TextButton(onClick = { onAction(RuntimeAction.STATUS) }, enabled = canOperate) {
-                        Text("重新检测")
-                    }
+                    Text(if (stop) "关闭静音保活" else "开启静音保活")
                 }
+            }
+            val message = feedback ?: when (install) {
+                RuntimeInstall.FAILED -> runtimeInstallFailureMessage(report?.installPhase)
+                RuntimeInstall.REMOVE_PENDING -> "静音保活未能完全卸载。请确认 Termux 已授权，再重试卸载。"
+                else -> null
+            }
+            if (message != null) Text(message, style = typography.bodyMedium)
+            if (queryFailed) {
+                Text("暂无法确认保活状态。请检查 Termux 授权，然后返回此页。", style = typography.bodyMedium)
+            }
+            if (queryFailed || install == RuntimeInstall.RUNNING || report?.playback == RuntimePlayback.UNKNOWN) {
+                TextButton(onClick = { onAction(RuntimeAction.STATUS) }, enabled = canOperate) { Text("重新检测") }
             }
         }
     }
@@ -1459,6 +1216,45 @@ private fun StatusMetricChip(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun AddressCopyRow(
+    label: String,
+    url: String,
+    usage: String,
+    copyLabel: String,
+    onCopy: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = label,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = onCopy) {
+                Text(copyLabel)
+            }
+        }
+        Text(
+            text = url,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium
+        )
+        Text(
+            text = usage,
+            modifier = Modifier.padding(top = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

@@ -27,8 +27,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class TermuxDispatchResult { SentToTermux, DispatchFailed }
-
 enum class TermuxDependencyCommand(val shellCommand: String) {
     UPDATE("pkg update -y && pkg upgrade -y"),
     PYTHON("pkg install -y python"),
@@ -38,11 +36,7 @@ enum class TermuxDependencyCommand(val shellCommand: String) {
 sealed class TermuxCommandOutcome {
     data class Exited(val exitCode: Int) : TermuxCommandOutcome()
     data object ExternalAppsDisabled : TermuxCommandOutcome()
-    data class TermuxError(
-        val err: Int,
-        val message: String,
-        val overlayPermissionDenied: Boolean
-    ) : TermuxCommandOutcome()
+    data class TermuxError(val err: Int, val message: String) : TermuxCommandOutcome()
     data object Unconfirmed : TermuxCommandOutcome()
 }
 
@@ -69,13 +63,6 @@ object TermuxBridge {
     private const val ACTION_TERMUX_CMD_RESULT = "com.aistudio.proxyhelper.ACTION_TERMUX_CMD_RESULT"
     private const val SCHEME_TERMUX_CMD = "aistudio-termux-cmd"
 
-    private val overlayPermissionDenial = Regex(
-        """(?i)(?:display over other apps|draw over (?:other )?apps|SYSTEM_ALERT_WINDOW)[^\r\n]*""" +
-            """(?:not granted|not allowed|denied|is required)|""" +
-            """(?:显示在其他应用上层|在其他应用上层显示|悬浮窗)[^\r\n]*(?:未授予|未授权|未开启|被拒绝)|""" +
-            """(?:请允许|请授予|请开启)[^\r\n]*(?:显示在其他应用上层|在其他应用上层显示|悬浮窗)"""
-    )
-
     private val pendingCommandResults = ConcurrentHashMap<String, CompletableDeferred<TermuxCommandOutcome>>()
     private val receiverRegistered = AtomicBoolean(false)
     private val nextPendingCode = AtomicInteger(1000)
@@ -95,11 +82,7 @@ object TermuxBridge {
                     if (errmsg.contains("allow-external-apps")) {
                         TermuxCommandOutcome.ExternalAppsDisabled
                     } else {
-                        TermuxCommandOutcome.TermuxError(
-                            err,
-                            errmsg,
-                            overlayPermissionDenied = overlayPermissionDenial.containsMatchIn(errmsg)
-                        )
+                        TermuxCommandOutcome.TermuxError(err, errmsg)
                     }
                 }
                 exitCode != null -> TermuxCommandOutcome.Exited(exitCode)
@@ -162,8 +145,15 @@ object TermuxBridge {
     private const val MAINTAINED_BRANCH = "termux-server"
     private const val LEGACY_MAINTAINED_COMMIT = "ac9c16467a4ac46761a7bd12c664003c0de14657"
     private const val PREVIOUS_MAINTAINED_COMMIT = "c1d48a2e24c3927daa2b780675aabdb904fd347c"
-    private const val TAVERN_RECORDS_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
-    private const val MAINTAINED_COMMIT = "5034250888096433a5074aeb030bb5129fd21dc8"
+    private const val LAST_MAINTAINED_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
+    private const val ROLLED_BACK_MAINTAINED_COMMIT = "5034250888096433a5074aeb030bb5129fd21dc8"
+    private const val MAINTAINED_COMMIT = "28483b7633b5f7d9953e360fab2a797dfc29896a"
+    internal const val MAINTAINED_DOWNLOAD_FAILED = 40
+    internal const val MAINTAINED_VERIFY_FAILED = 41
+    internal const val INSTALL_DIRECTORY_BLOCKED = 42
+    internal const val DEPENDENCY_BUILD_FAILED = 43
+    internal const val DEPLOY_START_FAILED = 44
+    internal const val UPDATE_STOP_FAILED = 45
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -191,69 +181,105 @@ object TermuxBridge {
 
         val envExports = buildEnvExports(settings, port)
 
-        val isPinnedInstall = "git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1"
+        val sourceFailure = "echo '[核验] 维护版来源或提交核验失败' >&2; exit $MAINTAINED_VERIFY_FAILED"
+        val directoryFailure = "echo '[目录] 安装目录已存在、有本地改动或不允许覆盖' >&2; exit $INSTALL_DIRECTORY_BLOCKED"
+        val buildFailure = "echo '[重建] 安装依赖或重新编译失败' >&2; exit $DEPENDENCY_BUILD_FAILED"
+        val update = action == TermuxAction.UPDATE_AND_REBUILD
+        val stopForUpdate = if (update) {
+            val stop = buildStopByPortBlock(port, "\"\$repo\"")
+            "echo '[停服] 正在确认反代已停服'; ($stop) || exit $UPDATE_STOP_FAILED; "
+        } else ""
+
         val verifyPinnedInstall =
             "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
                 "[ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $MAINTAINED_COMMIT ] && " +
                 "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef"
-        val verifyOrFail = "$verifyPinnedInstall || { echo '[部署] 维护版来源或提交核验失败' >&2; exit 1; }"
-
-        val advancePinnedInstall =
-            "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) && " +
-                "if [ \"\$_maintained_head\" = $TAVERN_RECORDS_COMMIT ] || " +
-                "[ \"\$_maintained_head\" = $PREVIOUS_MAINTAINED_COMMIT ] || " +
-                "[ \"\$_maintained_head\" = $LEGACY_MAINTAINED_COMMIT ]; then " +
-                "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
-                "git -C \"\$repo\" diff --no-ext-diff --quiet -- && " +
-                "git -C \"\$repo\" diff --no-ext-diff --cached --quiet -- && " +
-                "git -C \"\$repo\" fetch --no-tags origin refs/heads/$MAINTAINED_BRANCH:$maintainedRef && " +
-                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT && " +
-                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && " +
-                "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT || " +
-                "{ echo '[部署] 维护版接续失败，请检查仓库来源、提交及本地改动' >&2; exit 1; }; fi"
-        val preparePinnedInstall = "$advancePinnedInstall; $verifyOrFail"
-
+        val cleanInstall =
+            "git -C \"\$repo\" diff --no-ext-diff --ignore-submodules=none --quiet -- && " +
+                "git -C \"\$repo\" diff --no-ext-diff --ignore-submodules=none --cached --quiet --"
+        val allowedInstallHeads = listOf(
+            LEGACY_MAINTAINED_COMMIT, PREVIOUS_MAINTAINED_COMMIT, LAST_MAINTAINED_COMMIT,
+            ROLLED_BACK_MAINTAINED_COMMIT, MAINTAINED_COMMIT
+        ).joinToString("|")
+        val preparePinnedInstall =
+            "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] || { $sourceFailure; }; " +
+                "$cleanInstall || { $directoryFailure; }; " +
+                "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) || { $sourceFailure; }; " +
+                "case \"\$_maintained_head\" in $allowedInstallHeads) ;; *) $sourceFailure ;; esac; " +
+                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
+                "echo '[拉取] 正在下载维护版'; " +
+                // 只刷新远端跟踪引用。安装目录随后经核验和无覆盖检出接续。
+                "git -C \"\$repo\" fetch --no-tags origin +refs/heads/$MAINTAINED_BRANCH:$maintainedRef || " +
+                "{ echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED; }; " +
+                "echo '[核验] 正在核验维护版固定提交'; " +
+                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef || { $sourceFailure; }; " +
+                "{ [ \"\$_maintained_head\" = $ROLLED_BACK_MAINTAINED_COMMIT ] || " +
+                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT; } || { $sourceFailure; }; " +
+                "else $verifyPinnedInstall || { $sourceFailure; }; fi; " +
+                "$stopForUpdate" +
+                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
+                "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT || { $directoryFailure; }; " +
+                "$verifyPinnedInstall || { $sourceFailure; }; fi; "
         val ensureRepoBlock = buildString {
-            append("pkg update -y && pkg install -y git && ")
-            append("repo=$dirExpr && ")
-            append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done && ")
+            if (!update) append("pkg update -y && pkg install -y git || { $buildFailure; }; ")
+            append("repo=$dirExpr; ")
+            append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done; ")
             append("if [ -d \"\$repo/.git\" ]; then ")
-            append("if $isPinnedInstall; then $preparePinnedInstall; ")
-            append("else (git -C \"\$repo\" pull --ff-only || true); fi; ")
-            append("else ")
-            if (maintainedSource && action == TermuxAction.INSTALL_AND_START) {
-                // 在目标目录旁完成检出和核验，再以不覆盖的方式放入正式目录。
-                append("[ ! -e \"\$repo\" ] && [ ! -L \"\$repo\" ] || ")
-                append("{ echo '[部署] 目标目录已存在，请使用原安装或选择新的安装目录' >&2; exit 1; }; ")
-                append("(parent=\$(dirname -- \"\$repo\") && mkdir -p -- \"\$parent\" && ")
-                append("stage=\$(mktemp -d -- \"\$parent/.aistudio-deploy.XXXXXXXX\") && ")
-                append("trap 'rm -r -- \"\$stage\"' EXIT && ")
-                append("git clone --single-branch --branch $MAINTAINED_BRANCH -- $maintainedRepo \"\$stage/repo\" && ")
-                append("git -C \"\$stage/repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && ")
-                append("git -C \"\$stage/repo\" checkout --detach $MAINTAINED_COMMIT && ")
-                append("(repo=\"\$stage/repo\"; $verifyOrFail) && ")
-                append("git -C \"\$stage/repo\" config --local $MAINTAINED_INSTALL_KEY true && ")
-                append("mv -T -n -- \"\$stage/repo\" \"\$repo\" && [ ! -e \"\$stage/repo\" ]) || ")
-                append("{ echo '[部署] 维护版下载、核验或放入目标目录失败' >&2; exit 1; }; ")
-            } else if (maintainedSource) {
-                append("echo '[部署] 首次安装维护版请使用一键部署反代' >&2; exit 1; ")
+            append("if git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1; then ")
+            append(preparePinnedInstall)
+            if (maintainedSource) {
+                append("else $sourceFailure; fi; ")
             } else {
-                append("git clone -- $repoQuoted \"\$repo\" || exit 1; ")
+                append("else ")
+                append("[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $repoQuoted ] || { $sourceFailure; }; ")
+                append("$cleanInstall || { $directoryFailure; }; ")
+                append(stopForUpdate)
+                append("git -C \"\$repo\" pull --ff-only || { $sourceFailure; }; fi; ")
             }
-            append("fi && cd -- \"\$repo\"")
+            append("else ")
+            if (update) {
+                append("echo '[目录] 找不到反代安装目录' >&2; exit 66; ")
+            } else {
+                append("[ ! -e \"\$repo\" ] && [ ! -L \"\$repo\" ] || { $directoryFailure; }; ")
+                if (maintainedSource) {
+                    // 在目标目录旁完成检出和核验，再以不覆盖的方式放入正式目录。
+                    append("(parent=\$(dirname -- \"\$repo\") && mkdir -p -- \"\$parent\" && ")
+                    append("stage=\$(mktemp -d -- \"\$parent/.aistudio-deploy.XXXXXXXX\") || { $directoryFailure; }; ")
+                    append("trap 'rm -r -- \"\$stage\"' EXIT; ")
+                    append("echo '[拉取] 正在下载维护版'; ")
+                    append("git clone --single-branch --branch $MAINTAINED_BRANCH -- $maintainedRepo \"\$stage/repo\" || ")
+                    append("{ echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED; }; ")
+                    append("echo '[核验] 正在核验维护版固定提交'; ")
+                    append("(repo=\"\$stage/repo\"; git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && ")
+                    append("git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT && ")
+                    append("$verifyPinnedInstall && git -C \"\$repo\" config --local $MAINTAINED_INSTALL_KEY true) || ")
+                    append("{ $sourceFailure; }; ")
+                    append("mv -T -n -- \"\$stage/repo\" \"\$repo\" && [ ! -e \"\$stage/repo\" ] || { $directoryFailure; }) || exit \$?; ")
+                } else {
+                    append("git clone -- $repoQuoted \"\$repo\" || exit $MAINTAINED_DOWNLOAD_FAILED; ")
+                }
+            }
+            append("fi; cd -- \"\$repo\" || { $directoryFailure; }")
         }
+        val install = "echo '[重建] 正在安装依赖和编译'; bash install.sh" +
+            (if (update) " --rebuild" else "") + "$proxyFlag || { $buildFailure; }"
 
         return when (action) {
             TermuxAction.ENABLE_EXTERNAL_APPS -> "(set -e; mkdir -p \"\$HOME/.termux\"; cfg=\"\$HOME/.termux/termux.properties\"; src=\"\$cfg\"; [ -f \"\$src\" ] || src=/dev/null; tmp=\$(mktemp \"\$HOME/.termux/termux.properties.XXXXXX\"); trap 'rm -f \"\$tmp\"' EXIT; awk '!/^[[:space:]]*allow-external-apps([[:space:]]*[:=]|[[:space:]]+|\$)/ { print } END { print \"allow-external-apps = true\" }' \"\$src\" > \"\$tmp\"; mv -f \"\$tmp\" \"\$cfg\"; termux-reload-settings)"
 
             TermuxAction.INSTALL_AND_START -> {
-                val launch = trackedProxyLaunch("bash install.sh --start --port $port$proxyFlag", port, startId)
-                "$runtime$envExports && $ensureRepoBlock && { $launch; }"
+                val launch = trackedProxyLaunch("bash start.sh --port $port", port, startId)
+                val reportStart = startId?.let {
+                    "curl --noproxy '*' -s -m 3 --data-binary started " +
+                        "http://127.0.0.1:8099/deploy/$it >/dev/null; "
+                }.orEmpty()
+                "($runtime$envExports && { $ensureRepoBlock && { $install; " +
+                    "echo '[启动] 正在启动反代'; $reportStart$launch || " +
+                    "{ echo '[启动] 反代启动失败' >&2; exit $DEPLOY_START_FAILED; }; }; })"
             }
 
-            TermuxAction.INSTALL_ONLY -> {
-                "$envExports && $ensureRepoBlock && bash install.sh$proxyFlag"
-            }
+            TermuxAction.INSTALL_ONLY, TermuxAction.UPDATE_AND_REBUILD ->
+                "($envExports && { $ensureRepoBlock && { $install; }; })"
 
             TermuxAction.START_SERVICE -> {
                 val stop = if (restart) buildStopByPortBlock(port, ".") + " || exit \$?; " else ""
@@ -264,14 +290,7 @@ object TermuxBridge {
             }
 
             TermuxAction.STOP_SERVICE -> buildStopByPortBlock(port, dirExpr)
-            TermuxAction.START_TAVERN -> error("酒馆启动需要独立的交互式 Bash 命令")
 
-            TermuxAction.UPDATE_AND_REBUILD -> {
-                "repo=$dirExpr; [ -d \"\$repo/.git\" ] && " +
-                    "cd -- \"\$repo\" && $envExports && repo=. && " +
-                    "if $isPinnedInstall; then $preparePinnedInstall; else git pull --ff-only; fi && " +
-                    "bash install.sh --rebuild$proxyFlag"
-            }
         }
     }
 
@@ -461,33 +480,26 @@ object TermuxBridge {
             "python3 -c ${shellQuote(PROXY_PROCESS_SCRIPT.trimIndent())} stop $port $dirExpr; " +
             "else echo '[停服] 无法确认当前监听进程，请检查后重试。'; exit 78; fi"
 
-    fun runInTermux(
+    fun dispatchDeployment(context: Context, settings: ProxySettings, requestId: String): Boolean {
+        val command = buildCommand(TermuxAction.INSTALL_AND_START, settings, restoreRuntime = true, startId = requestId)
+        val signal = "curl --noproxy '*' -s -m 3 http://127.0.0.1:8099/deploy/$requestId --data-binary"
+        val captured = captureOutput(command, progress = true)
+        val script = "( $captured ); rc=\$?; $signal \"\$rc\" >/dev/null; exit \"\$rc\""
+        return dispatchCommand(context, script, background = false)
+    }
+
+    fun dispatchMaintenance(
         context: Context,
         action: TermuxAction,
         settings: ProxySettings,
-        requestId: String = ""
-    ): TermuxDispatchResult {
-        val command = buildCommand(
-            action, settings, restoreRuntime = true,
-            startId = requestId.takeIf { action == TermuxAction.INSTALL_AND_START && it.isNotEmpty() }
-        )
-
-        val script = when (action) {
-            TermuxAction.INSTALL_AND_START -> {
-                val signal = "curl --noproxy '*' -s -m 3 http://127.0.0.1:8099/deploy/$requestId --data-binary"
-                val captured = captureOutput(command, progress = true, operationId = requestId)
-                "$signal started >/dev/null; ( $captured ); rc=\$?; " +
-                    "$signal \"\$rc\" >/dev/null; exit \"\$rc\""
-            }
-            else -> command
-        }
-
-        return if (dispatchCommand(context, script, background = false)) {
-            TermuxDispatchResult.SentToTermux
-        } else {
-            TermuxDispatchResult.DispatchFailed
-        }
-    }
+        requestId: String
+    ): TermuxDispatchHandle = dispatchTrackedCommand(
+        context = context,
+        arguments = arrayOf("-lc", captureOutput(buildCommand(action, settings), operationId = requestId)),
+        requestId = requestId,
+        label = action.title,
+        background = false
+    )
 
     fun dispatchProxyStart(
         context: Context,
@@ -527,7 +539,7 @@ object TermuxBridge {
             sessionName = TermuxAction.STOP_SERVICE.title
         )
 
-    /** Default modes and inaccessible cross-package checks leave the grant unknown. */
+    /** null means Android did not expose a definite cross-package permission state. */
     @Suppress("DEPRECATION")
     fun termuxOverlayAllowed(context: Context): Boolean? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
@@ -661,19 +673,6 @@ object TermuxBridge {
         )
     }
 
-    fun dispatchTavernStart(
-        context: Context,
-        commandSnapshot: String,
-        requestId: String
-    ): TermuxDispatchHandle =
-        dispatchTrackedCommand(
-            context = context,
-            arguments = arrayOf("-ic", commandSnapshot),
-            requestId = requestId,
-            label = TermuxAction.START_TAVERN.title,
-            background = false
-        )
-
     fun dispatchDependencyCommand(context: Context, command: TermuxDependencyCommand): TermuxDispatchHandle =
         dispatchTrackedCommand(
             context = context,
@@ -768,15 +767,14 @@ object TermuxBridge {
         val callback = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_ONE_SHOT or mutable)
         TermuxResultReceiver.pending[requestId] = result
         try {
-            val body = SilentKeepaliveCommands.command(action, ::shellQuote)
             val dispatched = if (action == RuntimeAction.STATUS) {
                 dispatchCommand(
-                    context, body, background = true,
+                    context, SilentKeepaliveCommands.statusCommand(::shellQuote), background = true,
                     callback = callback, readRuntimeStatus = true
                 )
             } else {
                 val command = captureOutput(
-                    body, operationId = requireNotNull(operationId),
+                    SilentKeepaliveCommands.command(action), operationId = requireNotNull(operationId),
                     privateDiagnostics = true
                 )
                 dispatchCommand(context, command, background = true, callback = callback)
