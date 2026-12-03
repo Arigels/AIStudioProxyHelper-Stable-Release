@@ -42,6 +42,13 @@ class SettingsRepository(context: Context) {
         }
     }
 
+    fun saveMigratedRepoUrl(expectedRepoUrl: String): Boolean {
+        val currentRepoUrl = resolveRepoUrl(prefs.getString(KEY_REPO_URL, "").orEmpty())
+        if (currentRepoUrl != expectedRepoUrl || !isLegacyProxyRepoUrl(currentRepoUrl)) return false
+        prefs.edit().putString(KEY_REPO_URL, DEFAULT_PROXY_REPO_URL).apply()
+        return true
+    }
+
     /** 是否成功发起过安装（用于区分首次安装 / 日常启动）。 */
     var hasDeployed: Boolean
         get() = prefs.getBoolean(KEY_HAS_DEPLOYED, false)
@@ -54,18 +61,24 @@ class SettingsRepository(context: Context) {
     val deploymentTime: Long get() = prefs.getLong("deployment_time", 0L)
     val deploymentNotice: Boolean get() = prefs.getBoolean("deployment_notice", false)
     val deploymentSignal: String get() = prefs.getString("deployment_signal", "").orEmpty()
+    val deploymentSourceMigrated: Boolean get() = prefs.getBoolean("deployment_source_migrated", false)
 
     fun recordDeploymentSignal(id: String, signal: String): Unit = synchronized(deploymentLock) {
         if (id.isEmpty() || deploymentId != id) return@synchronized
-        if (signal == "started" && deploymentSignal.isNotEmpty()) return@synchronized
-        if (signal == "started" || signal.toIntOrNull() != null) {
-            prefs.edit().putString("deployment_signal", signal).apply()
+        val started = signal == "started" || signal == "started-migrated"
+        if (!started && signal.toIntOrNull() == null) return@synchronized
+        val edit = prefs.edit()
+        if (signal == "started-migrated") edit.putBoolean("deployment_source_migrated", true)
+        if (!started || deploymentSignal.isEmpty()) {
+            edit.putString("deployment_signal", if (started) "started" else signal)
         }
+        edit.apply()
     }
 
     fun beginDeployment(id: String, port: Int) = synchronized(deploymentLock) {
         val edit = prefs.edit().putString("deployment_id", id).putInt("deployment_port", port)
-            .remove("deployment_signal").putLong("deployment_time", System.currentTimeMillis())
+            .remove("deployment_signal").remove("deployment_source_migrated")
+            .putLong("deployment_time", System.currentTimeMillis())
         // 成功记录出现后，仍能区分本版新部署与升级前的老安装。
         if (!hasDeployed && !deploySucceeded) {
             edit.putBoolean(KEY_STARTED_WITH_CURRENT_SOURCE_POLICY, true)
@@ -75,7 +88,7 @@ class SettingsRepository(context: Context) {
 
     fun endDeployment(completed: Boolean, notify: Boolean = false) = synchronized(deploymentLock) {
         val edit = prefs.edit().remove("deployment_id").remove("deployment_time")
-            .remove("deployment_port").remove("deployment_signal")
+            .remove("deployment_port").remove("deployment_signal").remove("deployment_source_migrated")
         if (completed) {
             edit.putBoolean(KEY_HAS_DEPLOYED, true).putBoolean(KEY_DEPLOY_SUCCEEDED, true)
             edit.putBoolean("deployment_notice", notify).remove("deployment_notice_shown")
@@ -193,7 +206,13 @@ class SettingsRepository(context: Context) {
         private const val KEY_INSTALL_DIR = "install_dir"
         private const val KEY_REPO_URL = "repo_url"
         private const val KEY_STARTED_WITH_CURRENT_SOURCE_POLICY = "started_with_current_source_policy"
-        private const val LEGACY_PROXY_REPO_URL = "https://github.com/DeconstructedCube/aistudio-api.git"
+        internal const val LEGACY_PROXY_REPO_URL = "https://github.com/DeconstructedCube/aistudio-api.git"
+
+        internal fun proxyRepoUrlKey(value: String): String =
+            value.trim().trimEnd('/').removeSuffix(".git").lowercase()
+
+        internal fun isLegacyProxyRepoUrl(value: String): Boolean =
+            proxyRepoUrlKey(value) == proxyRepoUrlKey(LEGACY_PROXY_REPO_URL)
         private const val KEY_API_TEST_KEY = "api_test_key"
         private const val KEY_HAS_DEPLOYED = "has_deployed"
         private const val KEY_AGENT_BASE_URL = "agent_base_url"

@@ -10,6 +10,7 @@ import com.aistudio.proxyhelper.agent.AgentConfig
 import com.aistudio.proxyhelper.agent.AgentEngine
 import com.aistudio.proxyhelper.agent.AgentLine
 import com.aistudio.proxyhelper.agent.AgentMode
+import com.aistudio.proxyhelper.data.DEFAULT_PROXY_REPO_URL
 import com.aistudio.proxyhelper.data.EnvironmentStatus
 import com.aistudio.proxyhelper.data.ErrorFinding
 import com.aistudio.proxyhelper.data.ImportResult
@@ -470,6 +471,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!isCurrentRefresh(settings, generation, attempt)) return@async
             }
             if (attempt.isNotEmpty()) reconcileDeployment(attempt, settings, health)
+            if (settings !== _uiState.value.settings) {
+                _uiState.update { it.copy(service = it.service.copy(checking = false)) }
+                return@async
+            }
             val currentAttempt = settingsRepo.deploymentId
             if (currentAttempt.isNotEmpty() && health == ProxyHealthState.ONLINE) {
                 _uiState.update { it.copy(service = it.service.copy(checking = false)) }
@@ -1064,10 +1069,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return TermuxActionHandoff.COMMAND
         }
         val id = java.util.UUID.randomUUID().toString()
+        val generation = termuxPermissionGeneration
         LogCollector.clear()
         LogCollector.beginOperation(id)
         _uiState.update {
-            it.copy(activeProxyAction = action, awaitingConfirmation = false, maintenanceMessage = "",
+            it.copy(activeProxyAction = action, awaitingConfirmation = false,
+                maintenanceMessage = if (action == TermuxAction.UPDATE_AND_REBUILD &&
+                    SettingsRepository.isLegacyProxyRepoUrl(settings.repoUrl)
+                ) "正在将旧版反代接续到维护版…" else "",
                 deployMessage = "", deploymentOperation = null, overlayCommandMessage = null)
         }
         updateOverlaySnapshot(_uiState.value.service)
@@ -1087,7 +1096,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val outcome = if (result?.isCompleted == true) result.await() else null
                     val exit = LogCollector.operationOutput(id)?.exitCode
                         ?: (outcome as? TermuxCommandOutcome.Exited)?.exitCode
+                    if (exit == TermuxBridge.LEGACY_SOURCE_MIGRATED &&
+                        _uiState.value.activeProxyAction == action && proxyOperationCurrent(settings, generation)
+                    ) saveMigratedSource(settings)
                     val message = when {
+                        exit == TermuxBridge.LEGACY_SOURCE_MIGRATED -> "重新编译已完成，请启动反代并检查服务。"
                         exit == 0 -> if (action == TermuxAction.UPDATE_AND_REBUILD) {
                             "重新编译已完成，请启动反代并检查服务。"
                         } else {
@@ -1127,6 +1140,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "下载维护版失败，请检查 GitHub 连通性后重试。"
         TermuxBridge.INSTALL_SOURCE_UNKNOWN ->
             "无法确认现有安装是受支持的反代版本，请检查安装目录。"
+        TermuxBridge.LEGACY_INSTALL_INCOMPATIBLE ->
+            "无法确认旧版安装可原地升级，已保留原安装。请查看 Termux 提示。"
         TermuxBridge.MAINTAINED_VERIFY_FAILED ->
             "已连接维护仓库，但未找到候选所需版本。"
         TermuxBridge.INSTALL_DIRECTORY_BLOCKED ->
@@ -1142,6 +1157,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun proxyOperationCurrent(settings: ProxySettings, generation: Long): Boolean =
         settings === _uiState.value.settings && generation == termuxPermissionGeneration
+
+    private fun saveMigratedSource(settings: ProxySettings) {
+        if (!settingsRepo.saveMigratedRepoUrl(settings.repoUrl)) return
+        val migrated = settings.copy(repoUrl = DEFAULT_PROXY_REPO_URL)
+        if (deploymentSettings === settings) deploymentSettings = migrated
+        _uiState.update { it.copy(settings = migrated) }
+    }
 
     private fun finishOperation(id: String, result: String) {
         _uiState.update { state ->
@@ -1202,6 +1224,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = settings.port == settingsRepo.deploymentPort &&
             (deploymentSettings == null || deploymentSettings === settings) &&
             (deploymentPermissionGeneration == null || deploymentPermissionGeneration == termuxPermissionGeneration)
+        if (current && !manual && deploymentSettings === settings && settingsRepo.deploymentSourceMigrated) {
+            saveMigratedSource(settings)
+        }
         val canCheckHealth = if (manual) foreground && started else started || exit == 0
         val online = current && !failed && canCheckHealth && health == ProxyHealthState.ONLINE
         val portConflict = health == ProxyHealthState.PORT_CONFLICT

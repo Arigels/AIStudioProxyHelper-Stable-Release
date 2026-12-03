@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import com.aistudio.proxyhelper.data.RuntimeAction
 import com.aistudio.proxyhelper.data.DEFAULT_PROXY_REPO_URL
 import com.aistudio.proxyhelper.data.ProxySettings
+import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
 import com.aistudio.proxyhelper.net.LogCollector
 import kotlinx.coroutines.CompletableDeferred
@@ -148,6 +149,7 @@ object TermuxBridge {
     private const val LAST_MAINTAINED_COMMIT = "9df51310a8dcd0f616153ec99e97e3db7536287e"
     private const val ROLLED_BACK_MAINTAINED_COMMIT = "5034250888096433a5074aeb030bb5129fd21dc8"
     private const val MAINTAINED_COMMIT = "28483b7633b5f7d9953e360fab2a797dfc29896a"
+    private const val LEGACY_UPSTREAM_BASE = "c770aaf3c76a10dbcd6584d033bb76ffa80ccd27"
     internal const val MAINTAINED_DOWNLOAD_FAILED = 40
     internal const val MAINTAINED_VERIFY_FAILED = 41
     internal const val INSTALL_DIRECTORY_BLOCKED = 42
@@ -155,6 +157,8 @@ object TermuxBridge {
     internal const val DEPLOY_START_FAILED = 44
     internal const val UPDATE_STOP_FAILED = 45
     internal const val INSTALL_SOURCE_UNKNOWN = 46
+    internal const val LEGACY_SOURCE_MIGRATED = 47
+    internal const val LEGACY_INSTALL_INCOMPATIBLE = 48
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -170,8 +174,10 @@ object TermuxBridge {
         val runtime = if (restoreRuntime) SilentKeepaliveCommands.AUTO_START + "; " else ""
         val dirExpr = normalizeDirExpr(settings.installDir)
         val repoUrl = settings.repoUrl.trim()
-        val maintainedSource = repoUrl.trimEnd('/').removeSuffix(".git")
-            .equals(DEFAULT_PROXY_REPO_URL.removeSuffix(".git"), ignoreCase = true)
+        val officialUrl = SettingsRepository.proxyRepoUrlKey(DEFAULT_PROXY_REPO_URL)
+        val maintainedSource = SettingsRepository.proxyRepoUrlKey(repoUrl) == officialUrl
+        val legacySource = SettingsRepository.isLegacyProxyRepoUrl(repoUrl)
+        val canMigrate = maintainedSource || legacySource
         val repoQuoted = shellQuote(repoUrl)
         val maintainedRepo = shellQuote(DEFAULT_PROXY_REPO_URL)
         val maintainedRef = "refs/remotes/origin/$MAINTAINED_BRANCH"
@@ -183,6 +189,7 @@ object TermuxBridge {
         val envExports = buildEnvExports(settings, port)
 
         val sourceFailure = "echo '[核验] 无法确认本地仓库来源或当前提交' >&2; exit $INSTALL_SOURCE_UNKNOWN"
+        val legacyFailure = "echo '[核验] 无法确认旧版安装可原地升级，已保留原安装' >&2; exit $LEGACY_INSTALL_INCOMPATIBLE"
         val pinFailure = "echo '[核验] 维护分支未包含所需固定提交' >&2; exit $MAINTAINED_VERIFY_FAILED"
         val downloadFailure = "echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED"
         val directoryFailure = "echo '[目录] 安装目录已存在、有本地改动或不允许覆盖' >&2; exit $INSTALL_DIRECTORY_BLOCKED"
@@ -193,11 +200,8 @@ object TermuxBridge {
             "echo '[停服] 正在确认反代已停服'; ($stop) || exit $UPDATE_STOP_FAILED; "
         } else ""
 
-        val officialUrlKey = shellQuote(DEFAULT_PROXY_REPO_URL.removeSuffix(".git").lowercase())
-        val officialOrigin =
-            "_origin=\$(git -C \"\$repo\" config --local --get-all remote.origin.url) && " +
-                "while [ \"\${_origin%/}\" != \"\$_origin\" ]; do _origin=\${_origin%/}; done && " +
-                "_origin=\${_origin%.git} && [ \"\${_origin,,}\" = $officialUrlKey ]"
+        val officialUrlKey = shellQuote(officialUrl)
+        val legacyUrlKey = shellQuote(SettingsRepository.proxyRepoUrlKey(SettingsRepository.LEGACY_PROXY_REPO_URL))
         val verifyWorktree =
             "_root=\$(cd -- \"\$repo\" && pwd -P) && " +
                 "[ \"\$(git -C \"\$repo\" rev-parse --show-toplevel)\" = \"\$_root\" ] && " +
@@ -221,40 +225,61 @@ object TermuxBridge {
         ).joinToString("|")
         val markInstall = "git -C \"\$repo\" config --local $MAINTAINED_INSTALL_KEY true"
         val checkoutPin = "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT"
+        val fetchPin = "git -C \"\$repo\" fetch --no-tags -- $maintainedRepo " +
+            "+refs/heads/$MAINTAINED_BRANCH:$maintainedRef || { $downloadFailure; }; "
         val preparePinnedInstall =
             "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) || { $sourceFailure; }; " +
-                "case \"\$_maintained_head\" in $allowedInstallHeads) ;; *) $sourceFailure ;; esac; " +
-                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ] || ! $verifyPin; then " +
+                "if [ \"\$_legacy_origin\" = 0 ]; then " +
+                "case \"\$_maintained_head\" in $allowedInstallHeads) ;; *) $sourceFailure ;; esac; fi; " +
+                "if [ \"\$_legacy_origin\" = 1 ] || [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ] || ! $verifyPin; then " +
                 "echo '[拉取] 正在下载维护版'; " +
-                "git -C \"\$repo\" fetch --no-tags -- $maintainedRepo +refs/heads/$MAINTAINED_BRANCH:$maintainedRef || " +
-                "{ $downloadFailure; }; fi; " +
+                "$fetchPin fi; " +
                 "echo '[核验] 正在核验维护版固定提交'; " +
                 "$verifyPin || { $pinFailure; }; " +
-                "{ [ \"\$_maintained_head\" = $ROLLED_BACK_MAINTAINED_COMMIT ] || " +
-                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT; } || { $sourceFailure; }; " +
+                "if [ \"\$_legacy_origin\" = 1 ]; then " +
+                "git -C \"\$repo\" merge-base --is-ancestor $LEGACY_UPSTREAM_BASE $MAINTAINED_COMMIT && " +
+                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT && " +
+                "{ [ \"\$_maintained_head\" = $MAINTAINED_COMMIT ] || " +
+                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $LEGACY_UPSTREAM_BASE; } || " +
+                "{ $legacyFailure; }; " +
+                "printf '[迁移] 旧来源 %s，原 HEAD %s\\n' ${shellQuote(SettingsRepository.LEGACY_PROXY_REPO_URL)} \"\$_maintained_head\"; " +
+                "else { [ \"\$_maintained_head\" = $ROLLED_BACK_MAINTAINED_COMMIT ] || " +
+                "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT; } || { $sourceFailure; }; fi; " +
                 "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
                 "_check_checkout $MAINTAINED_COMMIT || { $directoryFailure; }; fi; " +
                 "$stopForUpdate" +
                 "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
                 "$checkoutPin || { $directoryFailure; }; fi; " +
                 "[ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $MAINTAINED_COMMIT ] || { $pinFailure; }; " +
-                "$markInstall || { $directoryFailure; }; "
+                "if [ \"\$_legacy_origin\" = 1 ]; then " +
+                "git -C \"\$repo\" config --local --replace-all remote.origin.url $maintainedRepo || { $directoryFailure; }; fi; " +
+                "$markInstall || { $directoryFailure; }; " +
+                "if [ \"\$_legacy_origin\" = 1 ] || [ ${if (legacySource) 1 else 0} = 1 ]; then _migrated=1; fi; "
         val ensureRepoBlock = buildString {
             if (!update) append("pkg update -y && pkg install -y git || { $buildFailure; }; ")
-            append("repo=$dirExpr; ")
+            append("repo=$dirExpr; _legacy_origin=0; _migrated=0; ")
             append(checkCheckout)
             append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done; ")
             append("if [ -d \"\$repo/.git\" ]; then ")
             append("[ ! -L \"\$repo\" ] && [ ! -L \"\$repo/.git\" ] && { $verifyWorktree; } || { $sourceFailure; }; ")
-            append("if $officialOrigin; then ")
+            append("mapfile -d '' -t _origins < <(git -C \"\$repo\" config --null --get-all remote.origin.url); ")
+            append("[ \"\${#_origins[@]}\" = 1 ] || { $sourceFailure; }; ")
+            append("mapfile -d '' -t _local_origins < <(git -C \"\$repo\" config --local --no-includes --null --get-all remote.origin.url); ")
+            append("[ \"\${#_local_origins[@]}\" = 1 ] && [ \"\${_local_origins[0]}\" = \"\${_origins[0]}\" ] || { $sourceFailure; }; ")
+            append("_origin=\${_origins[0]}; _origin_key=\$_origin; ")
+            append("while [ \"\${_origin_key%/}\" != \"\$_origin_key\" ]; do _origin_key=\${_origin_key%/}; done; ")
+            append("_origin_key=\${_origin_key%.git}; _origin_key=\${_origin_key,,}; ")
+            append("if [ \"\$_origin_key\" = $legacyUrlKey ] && [ ${if (canMigrate) 1 else 0} = 1 ]; then ")
+            append("_legacy_origin=1; echo '[迁移] 正在将旧版反代接续到维护版…'; fi; ")
+            append("if [ \"\$_origin_key\" = $officialUrlKey ] || [ \"\$_legacy_origin\" = 1 ]; then ")
             append("$cleanInstall || { $directoryFailure; }; ")
             append(preparePinnedInstall)
-            if (maintainedSource) {
+            if (canMigrate) {
                 append("else $sourceFailure; fi; ")
             } else {
                 append("else ")
                 append("if git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1; then $sourceFailure; fi; ")
-                append("[ \"\$(git -C \"\$repo\" config --local --get-all remote.origin.url)\" = $repoQuoted ] || { $sourceFailure; }; ")
+                append("[ \"\$_origin\" = $repoQuoted ] || { $sourceFailure; }; ")
                 append("$cleanInstall || { $directoryFailure; }; ")
                 append("_branch=\$(git -C \"\$repo\" symbolic-ref -q HEAD) || { $sourceFailure; }; ")
                 append("_upstream=\$(git -C \"\$repo\" for-each-ref --format='%(upstream:remotename)' \"\$_branch\") || { $sourceFailure; }; ")
@@ -297,7 +322,8 @@ object TermuxBridge {
             TermuxAction.INSTALL_AND_START -> {
                 val launch = trackedProxyLaunch("bash start.sh --port $port", port, startId)
                 val reportStart = startId?.let {
-                    "curl --noproxy '*' -s -m 3 --data-binary started " +
+                    "_phase=started; if [ \"\$_migrated\" = 1 ]; then _phase=started-migrated; fi; " +
+                        "curl --noproxy '*' -s -m 3 --data-binary \"\$_phase\" " +
                         "http://127.0.0.1:8099/deploy/$it >/dev/null; "
                 }.orEmpty()
                 "($runtime$envExports && { $ensureRepoBlock && { $install; " +
@@ -305,8 +331,14 @@ object TermuxBridge {
                     "{ echo '[启动] 反代启动失败' >&2; exit $DEPLOY_START_FAILED; }; }; })"
             }
 
-            TermuxAction.INSTALL_ONLY, TermuxAction.UPDATE_AND_REBUILD ->
+            TermuxAction.INSTALL_ONLY ->
                 "($envExports && { $ensureRepoBlock && { $install; }; })"
+
+            TermuxAction.UPDATE_AND_REBUILD -> {
+                val report = if (startId == null) "" else
+                    "if [ \"\$_migrated\" = 1 ]; then exit $LEGACY_SOURCE_MIGRATED; fi; "
+                "($envExports && { $ensureRepoBlock && { $install; $report}; })"
+            }
 
             TermuxAction.START_SERVICE -> {
                 val stop = if (restart) buildStopByPortBlock(port, ".") + " || exit \$?; " else ""
@@ -532,7 +564,7 @@ object TermuxBridge {
         requestId: String
     ): TermuxDispatchHandle = dispatchTrackedCommand(
         context = context,
-        arguments = arrayOf("-lc", captureOutput(buildCommand(action, settings), operationId = requestId)),
+        arguments = arrayOf("-lc", captureOutput(buildCommand(action, settings, startId = requestId), operationId = requestId)),
         requestId = requestId,
         label = action.title,
         background = false
