@@ -55,15 +55,15 @@ class SettingsRepository(context: Context) {
     val deploymentNotice: Boolean get() = prefs.getBoolean("deployment_notice", false)
     val deploymentSignal: String get() = prefs.getString("deployment_signal", "").orEmpty()
 
-    fun recordDeploymentSignal(id: String, signal: String) {
-        if (id.isEmpty() || deploymentId != id) return
-        if (signal == "started" && deploymentSignal.isNotEmpty()) return
+    fun recordDeploymentSignal(id: String, signal: String): Unit = synchronized(deploymentLock) {
+        if (id.isEmpty() || deploymentId != id) return@synchronized
+        if (signal == "started" && deploymentSignal.isNotEmpty()) return@synchronized
         if (signal == "started" || signal.toIntOrNull() != null) {
             prefs.edit().putString("deployment_signal", signal).apply()
         }
     }
 
-    fun beginDeployment(id: String, port: Int) {
+    fun beginDeployment(id: String, port: Int) = synchronized(deploymentLock) {
         val edit = prefs.edit().putString("deployment_id", id).putInt("deployment_port", port)
             .remove("deployment_signal").putLong("deployment_time", System.currentTimeMillis())
         // 成功记录出现后，仍能区分本版新部署与升级前的老安装。
@@ -73,7 +73,7 @@ class SettingsRepository(context: Context) {
         edit.apply()
     }
 
-    fun endDeployment(completed: Boolean, notify: Boolean = false) {
+    fun endDeployment(completed: Boolean, notify: Boolean = false) = synchronized(deploymentLock) {
         val edit = prefs.edit().remove("deployment_id").remove("deployment_time")
             .remove("deployment_port").remove("deployment_signal")
         if (completed) {
@@ -184,6 +184,7 @@ class SettingsRepository(context: Context) {
         }
 
     companion object {
+        private val deploymentLock = Any()
         private const val PREFS_NAME = "aistudio_proxy_helper_prefs"
         private const val KEY_PORT = "port"
         private const val KEY_CLIENT_CONNECTION_CONFIRMED = "client_connection_confirmed"

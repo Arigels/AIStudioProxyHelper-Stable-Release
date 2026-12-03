@@ -316,7 +316,9 @@ private fun PrimaryActionCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (!service.online) uiState.deployError?.let { err ->
+            val hasActionFeedback = uiState.maintenanceMessage.isNotBlank() ||
+                uiState.deployMessage.isNotBlank() || !uiState.deploymentOperation?.result.isNullOrBlank()
+            if (!service.online && !maintaining && !hasActionFeedback) uiState.deployError?.let { err ->
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(10.dp),

@@ -72,12 +72,9 @@ import androidx.compose.ui.unit.dp
 import java.security.SecureRandom
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.aistudio.proxyhelper.data.SettingsRepository
 import com.aistudio.proxyhelper.data.TermuxAction
-import com.aistudio.proxyhelper.overlay.OverlayState
 import com.aistudio.proxyhelper.net.LogCollector
 import com.aistudio.proxyhelper.network.EnvironmentChecker
 import com.aistudio.proxyhelper.overlay.OverlayService
@@ -95,10 +92,7 @@ import com.aistudio.proxyhelper.ui.theme.AIStudioProxyTheme
 
 class MainActivity : ComponentActivity() {
 
-    /** Compose 和悬浮窗请求使用同一个 ViewModel。 */
-    private val appViewModel: MainViewModel by lazy {
-        ViewModelProvider(this)[MainViewModel::class.java]
-    }
+    private val appViewModel: MainViewModel by lazy { MainViewModel.shared(application) }
     private var requestedTab by mutableStateOf<Int?>(null)
 
     /** 上一次按下返回键的时刻（单调计时），用于判断两秒内是否连按 */
@@ -149,7 +143,7 @@ class MainActivity : ComponentActivity() {
         handleLaunchIntent(intent)
     }
 
-    /** 将悬浮窗请求转交给 ViewModel，并切到反代页。 */
+    /** 处理悬浮窗等入口明确指定的页面。 */
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
         val tab = intent.getIntExtra(EXTRA_TAB, -1)
@@ -157,18 +151,6 @@ class MainActivity : ComponentActivity() {
             requestedTab = tab
             intent.removeExtra(EXTRA_TAB)
         }
-        val deploy = intent.getBooleanExtra(EXTRA_DEPLOY_NOW, false) && OverlayState.deployRequested
-        val action = when {
-            deploy -> TermuxAction.INSTALL_AND_START
-            OverlayState.consumeStartRequest(intent.getStringExtra(EXTRA_START_SERVICE)) ->
-                TermuxAction.START_SERVICE
-            else -> return
-        }
-        appViewModel.queueOverlayRequest(action)
-        if (deploy) OverlayState.deployRequested = false
-        intent.removeExtra(EXTRA_DEPLOY_NOW)
-        intent.removeExtra(EXTRA_START_SERVICE)
-        requestedTab = TAB_SETUP
     }
 
     companion object {
@@ -181,8 +163,6 @@ class MainActivity : ComponentActivity() {
         const val TAB_IMPORT = 3
 
         const val EXTRA_TAB = "extra_tab"
-        const val EXTRA_DEPLOY_NOW = "extra_deploy_now"
-        const val EXTRA_START_SERVICE = "extra_start_service"
     }
 }
 
@@ -196,7 +176,7 @@ private data class NavTab(
 @Composable
 private fun AIStudioProxyApp(
     activity: MainActivity,
-    viewModel: MainViewModel = viewModel(),
+    viewModel: MainViewModel,
     requestedTab: Int? = null,
     onTabHandled: () -> Unit = {}
 ) {
@@ -309,8 +289,6 @@ private fun AIStudioProxyApp(
         mutableStateOf(prefs.disclaimerAccepted && !prefs.permissionWizardShown)
     }
 
-    var overlayRequestsResumed by remember(lifecycleOwner) { mutableStateOf(false) }
-
     // 从 Termux / 系统设置返回时先同步悬浮窗，再刷新 UI 状态，确保按钮立刻变成「开启/关闭」
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
@@ -328,33 +306,11 @@ private fun AIStudioProxyApp(
                     viewModel.checkTermuxExternalCall()
                 }
                 viewModel.refreshServiceStatus(silent = true)
-                overlayRequestsResumed = true
-            } else if (event == Lifecycle.Event.ON_PAUSE) {
-                overlayRequestsResumed = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    LaunchedEffect(
-        uiState.pendingOverlayAction,
-        uiState.environmentLoaded,
-        uiState.applyingTermuxPermission,
-        uiState.checkingTermux,
-        uiState.termuxExternalCall,
-        overlayRequestsResumed,
-        showWizard,
-        showDisclaimer
-    ) {
-        if (!overlayRequestsResumed || showWizard || showDisclaimer) return@LaunchedEffect
-        when (viewModel.handlePendingOverlayRequest()) {
-            TermuxActionHandoff.NEEDS_INSTALL -> TermuxBridge.downloadTermux(context)
-            TermuxActionHandoff.NEEDS_PERMISSION -> requestTermuxPermission()
-            TermuxActionHandoff.WAITING, TermuxActionHandoff.COMMAND,
-            TermuxActionHandoff.VPN_CONFIRMATION, TermuxActionHandoff.FINISHED -> Unit
         }
     }
 

@@ -154,6 +154,7 @@ object TermuxBridge {
     internal const val DEPENDENCY_BUILD_FAILED = 43
     internal const val DEPLOY_START_FAILED = 44
     internal const val UPDATE_STOP_FAILED = 45
+    internal const val INSTALL_SOURCE_UNKNOWN = 46
     private const val MAINTAINED_INSTALL_KEY = "aistudio.fixed-deploy"
 
     /**
@@ -181,7 +182,9 @@ object TermuxBridge {
 
         val envExports = buildEnvExports(settings, port)
 
-        val sourceFailure = "echo '[核验] 维护版来源或提交核验失败' >&2; exit $MAINTAINED_VERIFY_FAILED"
+        val sourceFailure = "echo '[核验] 无法确认本地仓库来源或当前提交' >&2; exit $INSTALL_SOURCE_UNKNOWN"
+        val pinFailure = "echo '[核验] 维护分支未包含所需固定提交' >&2; exit $MAINTAINED_VERIFY_FAILED"
+        val downloadFailure = "echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED"
         val directoryFailure = "echo '[目录] 安装目录已存在、有本地改动或不允许覆盖' >&2; exit $INSTALL_DIRECTORY_BLOCKED"
         val buildFailure = "echo '[重建] 安装依赖或重新编译失败' >&2; exit $DEPENDENCY_BUILD_FAILED"
         val update = action == TermuxAction.UPDATE_AND_REBUILD
@@ -190,73 +193,97 @@ object TermuxBridge {
             "echo '[停服] 正在确认反代已停服'; ($stop) || exit $UPDATE_STOP_FAILED; "
         } else ""
 
-        val verifyPinnedInstall =
-            "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] && " +
-                "[ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $MAINTAINED_COMMIT ] && " +
-                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef"
+        val officialUrlKey = shellQuote(DEFAULT_PROXY_REPO_URL.removeSuffix(".git").lowercase())
+        val officialOrigin =
+            "_origin=\$(git -C \"\$repo\" config --local --get-all remote.origin.url) && " +
+                "while [ \"\${_origin%/}\" != \"\$_origin\" ]; do _origin=\${_origin%/}; done && " +
+                "_origin=\${_origin%.git} && [ \"\${_origin,,}\" = $officialUrlKey ]"
+        val verifyWorktree =
+            "_root=\$(cd -- \"\$repo\" && pwd -P) && " +
+                "[ \"\$(git -C \"\$repo\" rev-parse --show-toplevel)\" = \"\$_root\" ] && " +
+                "[ \"\$(git -C \"\$repo\" rev-parse --absolute-git-dir)\" = \"\$_root/.git\" ]"
+        val verifyPin = "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef"
         val cleanInstall =
             "git -C \"\$repo\" diff --no-ext-diff --ignore-submodules=none --quiet -- && " +
                 "git -C \"\$repo\" diff --no-ext-diff --ignore-submodules=none --cached --quiet --"
+        val checkCheckout =
+            "_check_checkout() (set -o pipefail; " +
+                "git -C \"\$repo\" read-tree -n -m -u HEAD \"\$1\" && " +
+                "git -C \"\$repo\" diff --no-renames --name-only --diff-filter=A -z HEAD \"\$1\" -- | " +
+                "while IFS= read -r -d '' path; do " +
+                "[ ! -e \"\$repo/\$path\" ] && [ ! -L \"\$repo/\$path\" ] || exit 1; " +
+                "while [[ \"\$path\" == */* ]]; do path=\${path%/*}; " +
+                "[ ! -L \"\$repo/\$path\" ] && { [ ! -e \"\$repo/\$path\" ] || [ -d \"\$repo/\$path\" ]; } || exit 1; " +
+                "done; done); "
         val allowedInstallHeads = listOf(
             LEGACY_MAINTAINED_COMMIT, PREVIOUS_MAINTAINED_COMMIT, LAST_MAINTAINED_COMMIT,
             ROLLED_BACK_MAINTAINED_COMMIT, MAINTAINED_COMMIT
         ).joinToString("|")
+        val markInstall = "git -C \"\$repo\" config --local $MAINTAINED_INSTALL_KEY true"
+        val checkoutPin = "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT"
         val preparePinnedInstall =
-            "[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $maintainedRepo ] || { $sourceFailure; }; " +
-                "$cleanInstall || { $directoryFailure; }; " +
-                "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) || { $sourceFailure; }; " +
+            "_maintained_head=\$(git -C \"\$repo\" rev-parse --verify HEAD) || { $sourceFailure; }; " +
                 "case \"\$_maintained_head\" in $allowedInstallHeads) ;; *) $sourceFailure ;; esac; " +
-                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
+                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ] || ! $verifyPin; then " +
                 "echo '[拉取] 正在下载维护版'; " +
-                // 只刷新远端跟踪引用。安装目录随后经核验和无覆盖检出接续。
-                "git -C \"\$repo\" fetch --no-tags origin +refs/heads/$MAINTAINED_BRANCH:$maintainedRef || " +
-                "{ echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED; }; " +
+                "git -C \"\$repo\" fetch --no-tags -- $maintainedRepo +refs/heads/$MAINTAINED_BRANCH:$maintainedRef || " +
+                "{ $downloadFailure; }; fi; " +
                 "echo '[核验] 正在核验维护版固定提交'; " +
-                "git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef || { $sourceFailure; }; " +
+                "$verifyPin || { $pinFailure; }; " +
                 "{ [ \"\$_maintained_head\" = $ROLLED_BACK_MAINTAINED_COMMIT ] || " +
                 "git -C \"\$repo\" merge-base --is-ancestor \"\$_maintained_head\" $MAINTAINED_COMMIT; } || { $sourceFailure; }; " +
-                "else $verifyPinnedInstall || { $sourceFailure; }; fi; " +
+                "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
+                "_check_checkout $MAINTAINED_COMMIT || { $directoryFailure; }; fi; " +
                 "$stopForUpdate" +
                 "if [ \"\$_maintained_head\" != $MAINTAINED_COMMIT ]; then " +
-                "git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT || { $directoryFailure; }; " +
-                "$verifyPinnedInstall || { $sourceFailure; }; fi; "
+                "$checkoutPin || { $directoryFailure; }; fi; " +
+                "[ \"\$(git -C \"\$repo\" rev-parse --verify HEAD)\" = $MAINTAINED_COMMIT ] || { $pinFailure; }; " +
+                "$markInstall || { $directoryFailure; }; "
         val ensureRepoBlock = buildString {
             if (!update) append("pkg update -y && pkg install -y git || { $buildFailure; }; ")
             append("repo=$dirExpr; ")
+            append(checkCheckout)
             append("while [ \"\${repo%/}\" != \"\$repo\" ] && [ \"\$repo\" != / ]; do repo=\${repo%/}; done; ")
             append("if [ -d \"\$repo/.git\" ]; then ")
-            append("if git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1; then ")
+            append("[ ! -L \"\$repo\" ] && [ ! -L \"\$repo/.git\" ] && { $verifyWorktree; } || { $sourceFailure; }; ")
+            append("if $officialOrigin; then ")
+            append("$cleanInstall || { $directoryFailure; }; ")
             append(preparePinnedInstall)
             if (maintainedSource) {
                 append("else $sourceFailure; fi; ")
             } else {
                 append("else ")
-                append("[ \"\$(git -C \"\$repo\" config --local --get remote.origin.url)\" = $repoQuoted ] || { $sourceFailure; }; ")
+                append("if git -C \"\$repo\" config --local --get $MAINTAINED_INSTALL_KEY >/dev/null 2>&1; then $sourceFailure; fi; ")
+                append("[ \"\$(git -C \"\$repo\" config --local --get-all remote.origin.url)\" = $repoQuoted ] || { $sourceFailure; }; ")
                 append("$cleanInstall || { $directoryFailure; }; ")
+                append("_branch=\$(git -C \"\$repo\" symbolic-ref -q HEAD) || { $sourceFailure; }; ")
+                append("_upstream=\$(git -C \"\$repo\" for-each-ref --format='%(upstream:remotename)' \"\$_branch\") || { $sourceFailure; }; ")
+                append("[ -n \"\$_upstream\" ] || { $sourceFailure; }; ")
+                append("git -C \"\$repo\" fetch -- \"\$_upstream\" || { $downloadFailure; }; ")
+                append("git -C \"\$repo\" merge-base --is-ancestor HEAD '@{upstream}' || { $sourceFailure; }; ")
+                append("_check_checkout '@{upstream}' || { $directoryFailure; }; ")
                 append(stopForUpdate)
-                append("git -C \"\$repo\" pull --ff-only || { $sourceFailure; }; fi; ")
+                append("git -C \"\$repo\" -c merge.autoStash=false merge --ff-only --no-overwrite-ignore '@{upstream}' || { $directoryFailure; }; fi; ")
             }
             append("else ")
             if (update) {
-                append("echo '[目录] 找不到反代安装目录' >&2; exit 66; ")
+                append("echo '[目录] 找不到可核实的反代安装目录' >&2; exit $INSTALL_SOURCE_UNKNOWN; ")
             } else {
-                append("[ ! -e \"\$repo\" ] && [ ! -L \"\$repo\" ] || { $directoryFailure; }; ")
+                append("[ ! -L \"\$repo\" ] && { [ ! -e \"\$repo\" ] || ")
+                append("{ [ -d \"\$repo\" ] && [ -z \"\$(ls -A -- \"\$repo\")\" ]; }; } || { $directoryFailure; }; ")
                 if (maintainedSource) {
                     // 在目标目录旁完成检出和核验，再以不覆盖的方式放入正式目录。
                     append("(parent=\$(dirname -- \"\$repo\") && mkdir -p -- \"\$parent\" && ")
                     append("stage=\$(mktemp -d -- \"\$parent/.aistudio-deploy.XXXXXXXX\") || { $directoryFailure; }; ")
                     append("trap 'rm -r -- \"\$stage\"' EXIT; ")
                     append("echo '[拉取] 正在下载维护版'; ")
-                    append("git clone --single-branch --branch $MAINTAINED_BRANCH -- $maintainedRepo \"\$stage/repo\" || ")
-                    append("{ echo '[拉取] 维护版下载失败' >&2; exit $MAINTAINED_DOWNLOAD_FAILED; }; ")
+                    append("git clone --single-branch --branch $MAINTAINED_BRANCH -- $maintainedRepo \"\$stage/repo\" || { $downloadFailure; }; ")
                     append("echo '[核验] 正在核验维护版固定提交'; ")
-                    append("(repo=\"\$stage/repo\"; git -C \"\$repo\" merge-base --is-ancestor $MAINTAINED_COMMIT $maintainedRef && ")
-                    append("git -C \"\$repo\" checkout --detach --no-overwrite-ignore $MAINTAINED_COMMIT && ")
-                    append("$verifyPinnedInstall && git -C \"\$repo\" config --local $MAINTAINED_INSTALL_KEY true) || ")
-                    append("{ $sourceFailure; }; ")
+                    append("(repo=\"\$stage/repo\"; $verifyPin && $checkoutPin && $markInstall) || { $pinFailure; }; ")
+                    append("if [ -d \"\$repo\" ]; then rmdir -- \"\$repo\" || { $directoryFailure; }; fi; ")
                     append("mv -T -n -- \"\$stage/repo\" \"\$repo\" && [ ! -e \"\$stage/repo\" ] || { $directoryFailure; }) || exit \$?; ")
                 } else {
-                    append("git clone -- $repoQuoted \"\$repo\" || exit $MAINTAINED_DOWNLOAD_FAILED; ")
+                    append("git clone -- $repoQuoted \"\$repo\" || { $downloadFailure; }; ")
                 }
             }
             append("fi; cd -- \"\$repo\" || { $directoryFailure; }")
@@ -480,12 +507,22 @@ object TermuxBridge {
             "python3 -c ${shellQuote(PROXY_PROCESS_SCRIPT.trimIndent())} stop $port $dirExpr; " +
             "else echo '[停服] 无法确认当前监听进程，请检查后重试。'; exit 78; fi"
 
-    fun dispatchDeployment(context: Context, settings: ProxySettings, requestId: String): Boolean {
+    fun dispatchDeployment(
+        context: Context,
+        settings: ProxySettings,
+        requestId: String,
+        background: Boolean = false
+    ): TermuxDispatchHandle {
         val command = buildCommand(TermuxAction.INSTALL_AND_START, settings, restoreRuntime = true, startId = requestId)
         val signal = "curl --noproxy '*' -s -m 3 http://127.0.0.1:8099/deploy/$requestId --data-binary"
         val captured = captureOutput(command, progress = true)
-        val script = "( $captured ); rc=\$?; $signal \"\$rc\" >/dev/null; exit \"\$rc\""
-        return dispatchCommand(context, script, background = false)
+        val output = if (background) " >/dev/null" else ""
+        val script = "( $captured )$output; rc=\$?; $signal \"\$rc\" >/dev/null; exit \"\$rc\""
+        return if (background) {
+            dispatchTrackedCommand(context, arrayOf("-lc", script), requestId, TermuxAction.INSTALL_AND_START.title)
+        } else {
+            TermuxDispatchHandle(dispatched = dispatchCommand(context, script, background = false))
+        }
     }
 
     fun dispatchMaintenance(
@@ -506,12 +543,14 @@ object TermuxBridge {
         settings: ProxySettings,
         requestId: String,
         restart: Boolean = false,
-        keepFailureWindow: Boolean = false
+        keepFailureWindow: Boolean = false,
+        background: Boolean = false
     ): TermuxDispatchHandle {
         val command = buildCommand(
             TermuxAction.START_SERVICE, settings, restoreRuntime = true, restart = restart, startId = requestId
         )
         val script = when {
+            background -> "(${captureOutput(command, progress = true, operationId = requestId)}) >/dev/null"
             restart -> captureOutput(command, operationId = requestId)
             keepFailureWindow ->
                 "start_status=0; $command || start_status=\$?; " +
@@ -525,7 +564,7 @@ object TermuxBridge {
             arguments = arrayOf("-lc", script),
             requestId = requestId,
             label = TermuxAction.START_SERVICE.title,
-            background = false
+            background = background
         )
     }
 
@@ -589,12 +628,13 @@ object TermuxBridge {
             """.trimIndent()
         )
         val start = trackedProxyLaunch("bash start.sh --port $port", port, startId)
+        val enterStart = if (startId != null) "echo '[START] 正在启动反代'; " else ""
         return "if command -v python3 >/dev/null 2>&1; then " +
             "python3 -c $checkPort || { rc=\$?; " +
             "if [ \"\$rc\" -eq 98 ]; then " +
             "echo '反代未启动。端口 $port 已被占用。请确认占用程序后重试。' >&2; fi; " +
             "exit \"\$rc\"; }; fi; " +
-            "$runtime$envExports && { $start; }"
+            "$runtime$envExports && { $enterStart$start; }"
     }
 
     private fun trackedProxyLaunch(command: String, port: Int, startId: String?): String {

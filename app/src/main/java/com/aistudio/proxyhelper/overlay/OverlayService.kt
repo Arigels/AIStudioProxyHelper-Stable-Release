@@ -78,18 +78,6 @@ data class OverlaySnapshot(
 }
 
 object OverlayState {
-    private var startRequestToken: String? = null
-
-    internal fun prepareStartRequest(): String =
-        java.util.UUID.randomUUID().toString().also { startRequestToken = it }
-
-    internal fun consumeStartRequest(token: String?): Boolean {
-        if (token == null || startRequestToken != token) return false
-        startRequestToken = null
-        return true
-    }
-
-    var deployRequested = false
     internal var dependencySetup: DependencySetup? = null
     internal var dependencyOwner: MainViewModel? = null
 
@@ -304,6 +292,8 @@ class OverlayService : Service() {
         }
     }
 
+    private val proxyActions by lazy { MainViewModel.shared(application) }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -315,6 +305,8 @@ class OverlayService : Service() {
             return
         }
         isRunning = true
+        LogCollector.start(applicationContext)
+        proxyActions.refreshServiceStatus(silent = true)
         windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
         buildViews()
         minimized = guidePrefs.getBoolean("overlay_minimized", false)
@@ -477,7 +469,7 @@ class OverlayService : Service() {
             visibility = View.GONE
         }
         val proxyStartBtn = TextView(this).apply {
-            text = TermuxAction.START_SERVICE.title
+            text = "重启反代"
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
@@ -842,7 +834,8 @@ class OverlayService : Service() {
                 lastErrorSolveButton?.visibility = View.GONE
             }
 
-            guideText?.text = if (statusStale) "状态待同步 · 打开 App 刷新" else "👉 ${snapshot.guidance}"
+            guideText?.text = proxyActions.uiState.value.overlayCommandMessage ?:
+                if (statusStale) "状态待同步 · 打开 App 刷新" else "👉 ${snapshot.guidance}"
             guideText?.setTextColor(Color.parseColor("#93C5FD"))
             guideText?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             guideText?.setTypeface(null, Typeface.NORMAL)
@@ -863,7 +856,9 @@ class OverlayService : Service() {
             val guideVisibility = if (guideMode) View.GONE else View.VISIBLE
             aiText?.visibility = guideVisibility
             elapsedText?.visibility = guideVisibility
-            guideText?.visibility = guideVisibility
+            guideText?.visibility = if (proxyActions.uiState.value.overlayCommandMessage != null) {
+                View.VISIBLE
+            } else guideVisibility
         }
 
         if (!detailsExpanded && !reportMode) {
@@ -924,7 +919,8 @@ class OverlayService : Service() {
             deploymentPrefs.deploySucceeded || proxyEverOnline
         val allowStart = hasDeployment && !reportMode && !snapshot.deploying &&
             deploymentPrefs.deploymentId.isEmpty() && OverlayState.dependencySetup == null
-        startProxyButton?.visibility = if (allowStart && !snapshot.online && !snapshot.changingProxy) View.VISIBLE else View.GONE
+        startProxyButton?.visibility = if (allowStart) View.VISIBLE else View.GONE
+        startProxyButton?.isEnabled = !snapshot.changingProxy && proxyActions.uiState.value.activeProxyAction == null
         applyOverlaySize()
     }
 
@@ -1344,42 +1340,27 @@ class OverlayService : Service() {
     ) {
         tut.setOnClickListener(null)
         tut.setTextColor(Color.parseColor("#DBEAFE"))
-        val installed = isPackageInstalled(TermuxBridge.TERMUX_PACKAGE)
-        val pending = SettingsRepository(applicationContext).deploymentId.isNotEmpty()
+        val state = proxyActions.uiState.value
+        val pending = deploymentPrefs.deploymentId.isNotEmpty() || state.activeProxyAction != null
         tut.text = when {
-            !installed -> "下载完成后请手动安装。"
-            pending -> "正在等待 Termux 部署，请查看原会话的进度。"
-            else -> "点击「一键部署反代」后，将打开 Termux 显示部署进度。请保持 Termux 在前台，部署完成后返回反代助手。"
+            pending -> "正在等待 Termux 返回部署结果。"
+            else -> "在后台将维护版安装到 Termux 并启动反代。"
         }
         btn?.visibility = View.VISIBLE
-        btn?.isEnabled = true
-        btn?.alpha = 1f
-        btn?.text = when {
-            !installed -> "下载 Termux"
-            pending -> "打开 Termux"
-            else -> "一键部署反代"
-        }
-        btn?.setOnClickListener {
-            when {
-                !installed -> TermuxBridge.downloadTermux(this)
-                pending -> TermuxBridge.openTermux(this)
-                else -> startDeployFromOverlay()
-            }
-        }
-        altBtn?.visibility = if (pending) View.VISIBLE else View.GONE
+        btn?.isEnabled = !pending
+        btn?.alpha = if (pending) 0.55f else 1f
+        btn?.text = "一键部署反代"
+        btn?.setOnClickListener { startDeployFromOverlay() }
+        altBtn?.visibility = View.VISIBLE
         altBtn?.isEnabled = true
         altBtn?.alpha = 1f
-        altBtn?.text = "返回反代助手"
+        altBtn?.text = "打开反代助手"
         altBtn?.setOnClickListener { openApp(tab = MainActivity.TAB_SETUP) }
     }
-
     private fun tutorialPanelBackground(): GradientDrawable = GradientDrawable().apply {
         cornerRadius = dp(8).toFloat()
         setColor(Color.parseColor("#14FFFFFF"))
     }
-
-    private fun isPackageInstalled(pkg: String): Boolean =
-        runCatching { packageManager.getPackageInfo(pkg, 0) }.isSuccess
 
     private fun openApp(tab: Int? = null): Boolean {
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -1396,31 +1377,14 @@ class OverlayService : Service() {
     }
 
     private fun startDeployFromOverlay() {
-        if (OverlayState.deployRequested) return
-        OverlayState.deployRequested = true
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(MainActivity.EXTRA_DEPLOY_NOW, true)
-        }
-        runCatching { startActivity(intent) }.onFailure {
-            OverlayState.deployRequested = false
-            Toast.makeText(this, "请打开反代助手，在反代页开始部署。", Toast.LENGTH_LONG).show()
-        }
+        proxyActions.executeOverlayAction(TermuxAction.INSTALL_AND_START)
+        render()
     }
 
-    /** 已部署服务的启动请求由前台 App 接手并接续授权。 */
     private fun startServiceFromOverlay() {
-        val token = OverlayState.prepareStartRequest()
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(MainActivity.EXTRA_START_SERVICE, token)
-        }
-        runCatching { startActivity(intent) }.onFailure {
-            OverlayState.consumeStartRequest(token)
-            Toast.makeText(this, "请打开反代助手，在反代页启动反代。", Toast.LENGTH_LONG).show()
-        }
+        proxyActions.executeOverlayAction(TermuxAction.START_SERVICE)
+        render()
     }
-
     /** 使用已回传的 Termux 日志、服务状态和用户选中的 AI 书签。 */
     private fun runDiagnose() {
         val prefs = SettingsRepository(applicationContext)
