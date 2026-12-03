@@ -1107,7 +1107,7 @@ class OverlayService : Service() {
         when {
             snapshot.online && snapshot.accountsLoaded && !snapshot.accountsReady -> renderImportStage(tut, btn, altBtn)
             !snapshot.online && dependencySetup != null -> renderDependencySetup(dependencySetup, tut, btn, altBtn)
-            deployingNow || !everDeployed -> renderDeployStage(tut, btn, altBtn)
+            deployingNow || !everDeployed -> renderDeployStage(tut, btn, altBtn, deployingNow)
             else -> {
                 tut.text = "反代未运行。请启动服务后再导入。"
                 tut.setTextColor(Color.parseColor("#DBEAFE"))
@@ -1336,12 +1336,13 @@ class OverlayService : Service() {
     private fun renderDeployStage(
         tut: TextView,
         btn: TextView?,
-        altBtn: TextView?
+        altBtn: TextView?,
+        deploying: Boolean
     ) {
         tut.setOnClickListener(null)
         tut.setTextColor(Color.parseColor("#DBEAFE"))
         val state = proxyActions.uiState.value
-        val pending = deploymentPrefs.deploymentId.isNotEmpty() || state.activeProxyAction != null
+        val pending = deploying || state.activeProxyAction != null
         tut.text = when {
             pending -> "正在等待 Termux 返回部署结果。"
             else -> "在后台将维护版安装到 Termux 并启动反代。"
